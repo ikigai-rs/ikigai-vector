@@ -16,12 +16,8 @@ categories = ["wasm", "algorithms"]
 publish = false
 
 [dependencies]
-# The released kernel, consumed from crates.io, so a host links exactly one `ikigai-core`.
-# The TRUE floor is 0.4.0: refusals are built as `Error::Denied(Denial)` (core 0.4.0, ledger
-# #3840), and `Invocation::depends_on` on a miss is older (core 0.1.93). 0.4.1 is stated so a
-# fresh resolve and CI's cached index agree on one core. ⚠ Under 0.x a caret is a range:
-# `"0.4.1"` is `<0.5.0`.
-ikigai-core = "0.4.1"
+# Core 0.5 cascade: 0.5.7 enables clean reuse by default.
+ikigai-core = "0.5.7"
 # Endpoints read through the kernel, whose `invoke` is `async_trait`.
 async-trait = "0.1"
 # The embedding answer (`urn:llm:embed`'s JSON face) is parsed, and the nearest JSON face
@@ -47,6 +43,5 @@ getrandom = { version = "0.3", features = ["wasm_js"] }
 
 [dev-dependencies]
 futures = "0.3"
-# The module recipe as one test (`tests/conformance.rs`). 0.15.0 is the conformance on
-# core 0.4. ⚠ `"0.15.0"` is `<0.16.0`.
-ikigai-conformance = "0.15.0"
+# The module recipe as one test (`tests/conformance.rs`); 0.16 uses core 0.5.
+ikigai-conformance = "0.16.0"
