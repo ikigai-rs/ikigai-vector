@@ -61,6 +61,14 @@ impl Host {
 
     /// A host over `vectors`, with indexes `a` and `b` declared with `backend`.
     pub fn with(vectors: Vectors, backend: &str) -> Host {
+        Self::with_mounts(vectors, backend, |_| EndpointSpace::new())
+    }
+
+    pub fn with_mounts(
+        vectors: Vectors,
+        backend: &str,
+        mounts: impl FnOnce(Arc<Mutex<String>>) -> EndpointSpace,
+    ) -> Host {
         let files = Arc::new(Mutex::new(BTreeMap::from([
             ("index/a.ttl".to_string(), declaration(backend, Some(5))),
             ("index/b.ttl".to_string(), declaration(backend, None)),
@@ -157,7 +165,7 @@ impl Host {
                     .output("application/json"),
             )
         };
-        let mounts = EndpointSpace::new()
+        let mounts = mounts(digest.clone())
             .bind(
                 UriTemplate::parse(ikigai_vector::FILE_TEMPLATE).unwrap(),
                 file,
