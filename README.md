@@ -16,7 +16,9 @@ The design is [docs/design.md](docs/design.md); this README is the contract that
 | embedding | `urn:vector:embedding:model:{m}:hash:{h}` | composition | `source` | built |
 | nearest | `urn:vector:nearest:index:{n}` (`text=`, `k=`) | composition | `source` | built |
 | change thread | `urn:vector:change:index:{n}` | Sink edge (no data) | `sink` | built |
-| persisted embeddings | per index, a sink through the kernel to the host's mount, keyed by `(digest, hash)` | ATOM | | planned |
+| persisted member list | `urn:vector:state:index:{n}` | ATOM (host mount) | `source`, `sink` | built for `flat` |
+| persisted embedding | `urn:vector:stored-embedding:index:{n}:digest:{d}:hash:{h}` | ATOM (host mount) | `source`, `sink` | built for `flat` |
+| active model digest | `urn:vector:model-digest:index:{n}` (`model=`, optional `provider=`) | ATOM (host mount) | `source` | used by persisted `flat` indexes |
 
 - **The index declaration** is the Turtle file `<config home>/vector/index/{n}.ttl`, read through
   the kernel as `urn:vector:file:path:index/{n}.ttl`, which the host binds over the config home's
@@ -37,7 +39,8 @@ The design is [docs/design.md](docs/design.md); this README is the contract that
 - **The index** answers a description, never vectors: the backend, exact or approximate, the
   model and the digest its vectors were made with, the dimensions, the member count, the digest of
   the member list (`sha256:` over each name and a newline, in byte order) and the bound on `k`.
-  Faces: `text/plain` (default) and `text/turtle`. `sink` with no body rebuilds it from its
+  Faces: `text/plain` (default) and `text/turtle`. The text face says whether it is persisted.
+  `sink` with no body rebuilds it from its
   declaration, its member list and their embeddings; with no members yet, it builds an empty one.
 - **A member** `sink` reads the passage's text through the kernel under the caller's capability,
   embeds it with the index's model and inserts it. `delete` removes it at once (idempotent: a
@@ -61,9 +64,15 @@ The design is [docs/design.md](docs/design.md); this README is the contract that
   target, and an endpoint cannot cut another one. Every member change and rebuild also writes
   `urn:vector:change:index:{n}` (as ikigai-store writes `urn:iki:store:graph-written:{graph}`),
   and nearest, the description and `exists` hang from it. It changes no data.
-- **Persisted embeddings** are planned, not built (design, section 1): today an index lives in the
-  process, and a restart costs re-adding its members, whose embeddings come back from the kernel's
-  cache while it holds them, or from the model.
+- **Persisted members and embeddings** use a member list per flat index and one entry per
+  distinct embedding. Writes publish the embedding first and the member list last, so an
+  interrupted write leaves the previous list readable. A restart restores membership and vectors
+  without reading passages or running the embedder. A nearest query whose text hash is already in
+  the index also runs without the model; an unseen query still needs its own embedding.
+  Queries never write persisted state.
+- **The active model digest** lets a persisted index check the model without embedding text.
+  If the digest differs, description, `exists`, `nearest` and member `sink` refuse until a
+  rebuild. A member `delete` can still remove an edge without loading a vector into the backend.
 
 ## Two digests are never compared
 
@@ -88,6 +97,57 @@ The endpoints that read the declaration file (the declaration, a member `sink`, 
 declare `urn:cap:fs:read:*`, since that read is the caller's and the conventional mount judges it
 by path. **Reading a passage is never granted here.** One index per corridor (a corpus and a
 readable set of graphs), never one index filtered afterward (design, section 4).
+
+## Mounting persisted state
+
+Bind the three persistence mounts beside the declaration, passage and embedding endpoints.
+A bound state mount activates persistence for the built-in flat backend; without it the index
+remains in memory. Other backends remain in memory.
+
+- `STATE_TEMPLATE` (`urn:vector:state:index:{n}`) holds the member list and model settings
+  for index `n`. Its `source` returns `text/plain` and returns `NotFound` only if the file does
+  not exist. Its `sink` atomically publishes UTF-8 `content` with `if-match` set to the previous
+  representation's content ID, or `if-none-match=*` for creation. A failed condition returns
+  `Conflict`; a failed staging write leaves the old file intact.
+- `STORED_EMBEDDING_TEMPLATE` (`urn:vector:stored-embedding:index:{n}:digest:{d}:hash:{h}`)
+  holds one embedding. `d` is the lowercase hexadecimal encoding of the UTF-8 bytes of the model
+  digest, and `h` is the lowercase SHA-256 of passage text. `source` returns `text/plain`;
+  `sink` supports the same atomic conditional writes. The module creates an entry before
+  publishing the member list. An interrupted write can leave an unreferenced entry. Rebuild can
+  replace a corrupt entry conditionally.
+- `MODEL_DIGEST_TEMPLATE` (`urn:vector:model-digest:index:{n}`) returns the active digest as
+  `text/plain` without embedding, given `model=` and an optional `provider=`. It must return the
+  digest that the embedder would return for the same arguments.
+
+All three mounts run under the caller's capability. State and embedding `sink` require the exact
+index write grant; their `source` and digest `source` require either that grant or the exact index
+read grant. The host must not expose persisted vectors to a caller lacking the corresponding
+index grant. State and embedding files must be read without stale caches across kernels; notify
+kernels of external changes or serve reads uncacheably. The host must enforce a 128 MiB per-index
+storage quota, including unreferenced entries left by interrupted writes and old rebuilds, and
+return `OverBudget` for a write past that quota. Remove unreferenced entries only after readers
+of the old member list have finished.
+
+Each file starts with its format version on the first line, a SHA-256 checksum on the second,
+and a JSON body. The version 1 member list records names, text hashes, model settings and digest;
+each version 1 embedding records its index, digest, text hash and normalized vector. Neither
+contains passage or query text. The module bounds the active index to 64 MiB (67,108,864 bytes)
+using a conservative per-embedding reservation and refuses additions past that bound. The member
+list itself is limited to 8 MiB, so a file mount can reread it for a conditional write. The host's
+128 MiB storage quota also covers unreferenced files, which are outside the active index; the
+additional space permits replacing a full active index during a rebuild.
+
+In the in-memory mount test with 5,000 distinct 768-dimensional passages (debug build, rustc
+1.100.1), the 5,000th add wrote 484,849 bytes and took 35.6 ms; the first nearest after a restart
+took 3.48 seconds and made no embedder call. These measurements include neither a real file
+system nor network latency; run `cargo test --test persistence
+thousands_of_768_dimensional_members_survive_restart -- --nocapture` to measure the test host.
+
+An unreadable file refuses reads, never silently becomes an empty index. Rebuilding with an intact
+member list keeps the members and replaces their vectors, including corrupt embedding files.
+Rebuilding from a corrupt or oversized member list that the mount can return starts an empty list,
+since its members cannot be trusted; re-add them from the corpus. If the mount cannot return a
+file at all, repair the mount before rebuilding.
 
 ## Caching: take nearest's names as a value
 

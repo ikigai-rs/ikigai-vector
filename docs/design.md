@@ -51,8 +51,10 @@ from. Faces: `text/plain` by default, `text/turtle`. The text face follows ACCES
 lines of words, one fact per line.
 
 The index records the **model digest** it was built with (ikigai-llm's `urn:llm:embed` answer
-names it). If `urn:llm:<provider>:installed` changes the digest, the index's thread is cut and
-the index answers as stale until it is rebuilt. Vectors from two digests are never compared.
+names it). A persisted flat index checks this against the host's
+`urn:vector:model-digest:index:{n}` without asking for an embedding. The host cuts the digest's
+dependencies when the installed digest changes, and the index answers as stale until it is
+rebuilt. Vectors from two digests are never compared.
 
 ### Member: `urn:vector:member:index:{n}:passage:{p}`
 
@@ -76,13 +78,16 @@ and its answer carries the digest. A name with no text behind it cannot be compu
 alone. So the member endpoint, which holds the text, is the caller. A direct `source` of an
 embedding name that is not cached is `NotFound`, naming the member endpoint as the way in.
 
-Embeddings are also **persisted** per index (a sink through the kernel to the host's mount), keyed
-by `(digest, hash)`. A kernel cache eviction or a restart then costs a rebuild, not a re-embed.
-This matters: re-embedding is the expensive step (section 5).
+A host can persist flat indexes with a member list at `urn:vector:state:index:{n}` and one
+entry per embedding at `urn:vector:stored-embedding:index:{n}:digest:{d}:hash:{h}`. Each
+embedding is written before the member list is conditionally replaced. A restart restores the
+index without re-embedding passages. This matters: re-embedding is the expensive step
+(section 5).
 
 ### Nearest: `urn:vector:nearest:index:{n}` (`text=`, `k=`)
 
-The query's text is embedded with the index's model. The backend returns the `k` nearest members,
+The query's text is embedded with the index's model unless the verified index already holds an
+embedding at its hash. The backend returns the `k` nearest members,
 and the answer is **passage names, never passage text**:
 
 ```text

@@ -61,6 +61,14 @@ impl Host {
 
     /// A host over `vectors`, with indexes `a` and `b` declared with `backend`.
     pub fn with(vectors: Vectors, backend: &str) -> Host {
+        Self::with_mounts(vectors, backend, |_| EndpointSpace::new())
+    }
+
+    pub fn with_mounts(
+        vectors: Vectors,
+        backend: &str,
+        mounts: impl FnOnce(Arc<Mutex<String>>) -> EndpointSpace,
+    ) -> Host {
         let files = Arc::new(Mutex::new(BTreeMap::from([
             ("index/a.ttl".to_string(), declaration(backend, Some(5))),
             ("index/b.ttl".to_string(), declaration(backend, None)),
@@ -119,20 +127,27 @@ impl Host {
                 let text = inv.inline_str("text")?.to_string();
                 embeds.fetch_add(1, Ordering::SeqCst);
                 embedded.lock().unwrap().push(text.clone());
-                let vector: Vec<f64> = match text.strip_prefix("vec:") {
-                    Some(values) => values
-                        .split(',')
-                        .map(|v| v.trim().parse::<f64>().expect("a number"))
-                        .collect(),
-                    None => {
-                        let hash = ikigai_vector::embedding_name("x", &text);
-                        let hex = hash.rsplit(':').next().unwrap();
-                        (0..4)
-                            .map(|i| {
-                                let byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap();
-                                f64::from(byte) - 127.5
-                            })
-                            .collect()
+                let vector: Vec<f64> = if text.starts_with("vec768:") {
+                    (0..768)
+                        .map(|i| f64::from((i * 97 % 251) as u32) - 125.5)
+                        .collect()
+                } else {
+                    match text.strip_prefix("vec:") {
+                        Some(values) => values
+                            .split(',')
+                            .map(|v| v.trim().parse::<f64>().expect("a number"))
+                            .collect(),
+                        None => {
+                            let hash = ikigai_vector::embedding_name("x", &text);
+                            let hex = hash.rsplit(':').next().unwrap();
+                            (0..4)
+                                .map(|i| {
+                                    let byte =
+                                        u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap();
+                                    f64::from(byte) - 127.5
+                                })
+                                .collect()
+                        }
                     }
                 };
                 let body = serde_json::json!({
@@ -157,7 +172,7 @@ impl Host {
                     .output("application/json"),
             )
         };
-        let mounts = EndpointSpace::new()
+        let mounts = mounts(digest.clone())
             .bind(
                 UriTemplate::parse(ikigai_vector::FILE_TEMPLATE).unwrap(),
                 file,

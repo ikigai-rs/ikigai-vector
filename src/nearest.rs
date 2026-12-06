@@ -13,9 +13,9 @@ use serde_json::json;
 use crate::embedding::embed;
 use crate::index::{change_thread, digest_mismatch};
 use crate::{
-    count, face, index_binding, named, normalize, read_index_scope, require, term, turtle, Hit,
-    Inner, INDEX_PREFIX, JSON, NEAREST_ID, NEAREST_PREFIX, READ_INDEX, TEXT, TURTLE, XSD_INTEGER,
-    XSD_STRING,
+    count, face, index_binding, named, normalize, read_index_scope, require, sha256_hex, term,
+    turtle, Hit, Inner, INDEX_PREFIX, JSON, NEAREST_ID, NEAREST_PREFIX, READ_INDEX, TEXT, TURTLE,
+    XSD_INTEGER, XSD_STRING,
 };
 
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
@@ -149,9 +149,14 @@ impl Endpoint for NearestEndpoint {
         require(inv, &read_index_scope(n), &format!("reading index `{n}`"))?;
         inv.depends_on(change_thread(n));
         inv.depends_on(format!("{INDEX_PREFIX}{n}"));
+        let restored = self.inner.restored(inv, n).await?;
         let (model, provider, max_k) = {
             let indexes = self.inner.indexes.lock().expect("index lock");
-            let Some(state) = indexes.get(n) else {
+            let Some(state) = restored
+                .as_ref()
+                .map(|s| s.state())
+                .or_else(|| indexes.get(n))
+            else {
                 return Err(Error::NotFound(format!(
                     "index `{n}` is not built: add a member with `sink \
                      urn:vector:member:index:{n}:passage:{{p}}`, or build it empty with `sink \
@@ -188,10 +193,21 @@ impl Endpoint for NearestEndpoint {
         }
         let empty = {
             let indexes = self.inner.indexes.lock().expect("index lock");
-            indexes.get(n).is_none_or(|s| s.backend.is_empty())
+            restored
+                .as_ref()
+                .map(|s| s.state())
+                .or_else(|| indexes.get(n))
+                .is_none_or(|s| s.backend.is_empty())
         };
         let query = if empty {
             None
+        } else if let Some((digest, vector)) = restored.as_ref().and_then(|s| {
+            Some((
+                s.digest.as_ref()?,
+                s.embedding(&sha256_hex(text.as_bytes()))?,
+            ))
+        }) {
+            Some((digest.clone(), vector.to_vec()))
         } else {
             let embedded = embed(inv, &model, provider.as_deref(), text).await?;
             let vector = normalize(&embedded.vector).map_err(|why| {
@@ -201,7 +217,11 @@ impl Endpoint for NearestEndpoint {
         };
         let answer = {
             let indexes = self.inner.indexes.lock().expect("index lock");
-            let Some(state) = indexes.get(n) else {
+            let Some(state) = restored
+                .as_ref()
+                .map(|s| s.state())
+                .or_else(|| indexes.get(n))
+            else {
                 return Err(Error::NotFound(format!("index `{n}` is not built")));
             };
             let hits = match (&query, &state.digest) {

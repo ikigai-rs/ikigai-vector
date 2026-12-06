@@ -17,10 +17,11 @@ use oxrdf::{Literal, Triple};
 
 use crate::declaration::{self, Declaration};
 use crate::embedding::embed;
+use crate::persistence::{self, Snapshot, State, Stored};
 use crate::{
     announce, count, face, index_binding, iri, named, normalize, plain, read_index_scope, require,
     sha256_hex, term, turtle, write_index_scope, IndexState, Inner, CHANGE_ID, CHANGE_PREFIX,
-    DECLARATION_PREFIX, FS_READ, INDEX_ID, INDEX_PREFIX, MEMBER_ID, READ_INDEX, TEXT, TURTLE,
+    DECLARATION_PREFIX, FLAT, FS_READ, INDEX_ID, INDEX_PREFIX, MEMBER_ID, READ_INDEX, TEXT, TURTLE,
     WRITE_INDEX, XSD_ANY_URI, XSD_STRING,
 };
 
@@ -31,7 +32,7 @@ pub(crate) fn change_thread(n: &str) -> String {
     format!("{CHANGE_PREFIX}{n}")
 }
 
-fn rebuild_hint(n: &str) -> String {
+pub(crate) fn rebuild_hint(n: &str) -> String {
     format!("rebuild it with `sink {INDEX_PREFIX}{n}`")
 }
 
@@ -68,7 +69,7 @@ async fn embed_passage(
     inv: &Invocation<'_>,
     declaration: &Declaration,
     passage: &str,
-) -> Result<(String, Vec<f32>)> {
+) -> Result<(String, String, Vec<f32>)> {
     let n = &declaration.index;
     let repr = match inv.source(&iri(passage)?).await {
         Ok(repr) => repr,
@@ -116,7 +117,7 @@ async fn embed_passage(
             declaration.model
         ))
     })?;
-    Ok((embedded.digest, vector))
+    Ok((embedded.digest, sha256_hex(text.as_bytes()), vector))
 }
 
 /// The refusal when the declaration no longer builds the vectors the index holds.
@@ -140,12 +141,17 @@ pub(crate) struct IndexEndpoint {
 }
 
 impl IndexEndpoint {
-    fn describe_index(&self, inv: &Invocation<'_>, n: &str) -> Result<Representation> {
+    async fn describe_index(&self, inv: &Invocation<'_>, n: &str) -> Result<Representation> {
         let face = face(inv, &[TEXT, TURTLE], "an index")?;
         require(inv, &read_index_scope(n), &format!("reading index `{n}`"))?;
         inv.depends_on(change_thread(n));
+        let restored = self.inner.restored(inv, n).await?;
         let indexes = self.inner.indexes.lock().expect("index lock");
-        let Some(state) = indexes.get(n) else {
+        let Some(state) = restored
+            .as_ref()
+            .map(|s| s.state())
+            .or_else(|| indexes.get(n))
+        else {
             return Err(Error::NotFound(format!(
                 "index `{n}` is not built: add a member with `sink \
                  urn:vector:member:index:{n}:passage:{{p}}`, or build it empty with `sink \
@@ -163,13 +169,18 @@ impl IndexEndpoint {
             };
             format!(
                 "index {n}\nbackend {}\n{}\nmodel {}\n{digest}\n{}\n{}\nmember list {list}\nk at \
-                 most {}\n",
+                 most {}\n{}\n",
                 d.backend,
                 if exact { "exact" } else { "approximate" },
                 d.model,
                 count(d.dimensions, "dimension", "dimensions"),
                 count(passages.len(), "member", "members"),
-                d.max_k
+                d.max_k,
+                if restored.is_some() {
+                    "the index is persisted"
+                } else {
+                    "the index is not persisted"
+                }
             )
             .into_bytes()
         } else {
@@ -245,18 +256,37 @@ impl IndexEndpoint {
         }
         let declaration = declaration::read(inv, n).await?;
         let factory = self.inner.factory(&declaration.backend)?.clone();
-        let members: Vec<String> = {
-            let indexes = self.inner.indexes.lock().expect("index lock");
-            indexes
+        let stored = self.inner.stored(inv, n).await?;
+        let persistent = stored.mounted() && declaration.backend == FLAT;
+        let discarded_members = matches!(
+            stored,
+            Stored::File(_, State::Corrupt | State::Oversize | State::OversizeMembers)
+        );
+        let members: Vec<String> = match &stored {
+            Stored::File(_, State::Ready(prior)) => prior.members.keys().cloned().collect(),
+            // Rebuilding replaces unreadable bytes rather than trusting a partial member list.
+            Stored::File(_, State::Corrupt | State::Oversize | State::OversizeMembers) => {
+                Vec::new()
+            }
+            _ => self
+                .inner
+                .indexes
+                .lock()
+                .expect("index lock")
                 .get(n)
                 .map(|s| s.backend.passages())
-                .unwrap_or_default()
+                .unwrap_or_default(),
         };
         announce(inv, n).await?;
         let mut digest: Option<String> = None;
-        let mut backend = factory(declaration.dimensions);
+        let mut snapshot = persistent.then(|| Snapshot::empty(&declaration));
+        let mut backend = (!persistent).then(|| factory(declaration.dimensions));
+        if let Some(snapshot) = &snapshot {
+            snapshot.check_rebuild_room(&members)?;
+            snapshot.current_digest(inv).await?;
+        }
         for passage in &members {
-            let (got, vector) = embed_passage(inv, &declaration, passage).await?;
+            let (got, hash, vector) = embed_passage(inv, &declaration, passage).await?;
             match &digest {
                 Some(held) if *held != got => {
                     return Err(Error::Conflict(format!(
@@ -267,15 +297,47 @@ impl IndexEndpoint {
                 }
                 _ => digest = Some(got),
             }
-            backend.insert(passage, &vector);
+            if let Some(snapshot) = &mut snapshot {
+                snapshot.insert(passage, hash, vector)?;
+                snapshot.check_room(None)?;
+            } else if let Some(backend) = &mut backend {
+                backend.insert(passage, &vector);
+            }
         }
-        let count_line = {
+        let count_line = if let Some(mut snapshot) = snapshot {
+            snapshot.digest.clone_from(&digest);
+            snapshot.check_digest(inv).await?;
+            persistence::save(
+                inv,
+                n,
+                &stored,
+                Some(&snapshot),
+                self.inner.snapshots.as_ref(),
+                true,
+            )
+            .await?;
+            self.inner.indexes.lock().expect("index lock").remove(n);
+            count(snapshot.members.len(), "member", "members")
+        } else {
+            let backend = backend.expect("volatile rebuild has a backend");
+            let from_file = matches!(
+                stored,
+                Stored::File(
+                    _,
+                    State::Ready(_) | State::Corrupt | State::Oversize | State::OversizeMembers
+                )
+            );
+            if from_file {
+                // A rebuild to a different backend retires the previous flat snapshot.
+                persistence::save(inv, n, &stored, None, self.inner.snapshots.as_ref(), false)
+                    .await?;
+            }
             let mut indexes = self.inner.indexes.lock().expect("index lock");
             let now: Vec<String> = indexes
                 .get(n)
                 .map(|s| s.backend.passages())
                 .unwrap_or_default();
-            if now != members {
+            if !from_file && now != members {
                 return Err(Error::Conflict(format!(
                     "the members of index `{n}` changed during the rebuild; sink it again"
                 )));
@@ -296,8 +358,13 @@ impl IndexEndpoint {
             Some(d) => format!("digest {d}"),
             None => "no vectors".to_string(),
         };
+        let recovery = if discarded_members {
+            "; the unreadable member list was discarded, so add its passages again"
+        } else {
+            ""
+        };
         Ok(plain(format!(
-            "rebuilt index {n}: {count_line}, model {} {digest}\n",
+            "rebuilt index {n}: {count_line}, model {} {digest}{recovery}\n",
             declaration.model
         )))
     }
@@ -308,7 +375,7 @@ impl Endpoint for IndexEndpoint {
     async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation> {
         let n = index_binding(inv)?;
         match inv.request.verb {
-            Verb::Source => self.describe_index(inv, n),
+            Verb::Source => self.describe_index(inv, n).await,
             Verb::Sink => self.rebuild(inv, n).await,
             other => Err(Error::InvalidArgument {
                 name: "verb".to_string(),
@@ -384,7 +451,18 @@ impl MemberEndpoint {
                 }
             }
         }
-        let (digest, vector) = embed_passage(inv, &declaration, p).await?;
+        let stored = self.inner.stored(inv, n).await?;
+        if stored.mounted() && declaration.backend == FLAT {
+            return self.add_persisted(inv, &declaration, p, &stored).await;
+        }
+        if let Some(snapshot) = stored.snapshot(n)? {
+            return Err(declaration_changed(
+                n,
+                &snapshot.declaration(),
+                &declaration,
+            ));
+        }
+        let (digest, _, vector) = embed_passage(inv, &declaration, p).await?;
         announce(inv, n).await?;
         let line = {
             let mut indexes = self.inner.indexes.lock().expect("index lock");
@@ -427,12 +505,91 @@ impl MemberEndpoint {
         Ok(plain(line))
     }
 
+    async fn add_persisted(
+        &self,
+        inv: &Invocation<'_>,
+        declaration: &Declaration,
+        p: &str,
+        stored: &Stored,
+    ) -> Result<Representation> {
+        let n = &declaration.index;
+        let mut snapshot = match stored.snapshot(n)? {
+            Some(prior) => {
+                let held = prior.declaration();
+                if !held.same_vectors(declaration) {
+                    return Err(declaration_changed(n, &held, declaration));
+                }
+                prior.check_digest(inv).await?;
+                (**prior).clone()
+            }
+            None => Snapshot::empty(declaration),
+        };
+        snapshot.check_room(Some(p))?;
+        snapshot.current_digest(inv).await?;
+        persistence::hydrate(inv, &mut snapshot).await?;
+        let (digest, hash, vector) = embed_passage(inv, declaration, p).await?;
+        if let Some(held) = &snapshot.digest {
+            if held != &digest {
+                return Err(digest_mismatch(n, &declaration.model, held, &digest));
+            }
+        }
+        snapshot.check_against(inv, &digest).await?;
+        snapshot.digest = Some(digest);
+        let (verb, preposition) = if snapshot.members.contains_key(p) {
+            ("refreshed", "in")
+        } else {
+            ("added", "to")
+        };
+        snapshot.insert(p, hash, vector)?;
+        snapshot.set_max_k(declaration.max_k);
+        announce(inv, n).await?;
+        persistence::save(
+            inv,
+            n,
+            stored,
+            Some(&snapshot),
+            self.inner.snapshots.as_ref(),
+            false,
+        )
+        .await?;
+        announce(inv, n).await?;
+        Ok(plain(format!(
+            "{verb} {p} {preposition} index {n}: {}\n",
+            count(snapshot.members.len(), "member", "members")
+        )))
+    }
+
     async fn remove(&self, inv: &Invocation<'_>, n: &str, p: &str) -> Result<Representation> {
         require(
             inv,
             &write_index_scope(n),
             &format!("removing a member from index `{n}`"),
         )?;
+        let stored = self.inner.stored(inv, n).await?;
+        if let Some(prior) = stored.snapshot(n)? {
+            let mut snapshot = (**prior).clone();
+            // Membership deletion is safe even when the model has changed. It never
+            // instantiates the backend or compares vectors.
+            let removed = snapshot.remove(p);
+            let members = count(snapshot.members.len(), "member", "members");
+            if !removed {
+                return Ok(plain(format!(
+                    "{p} is not a member of index {n}: {members}\n"
+                )));
+            }
+            announce(inv, n).await?;
+            persistence::save(
+                inv,
+                n,
+                &stored,
+                Some(&snapshot),
+                self.inner.snapshots.as_ref(),
+                false,
+            )
+            .await?;
+            announce(inv, n).await?;
+            return Ok(plain(format!("removed {p} from index {n}: {members}\n")));
+        }
         let held = {
             let indexes = self.inner.indexes.lock().expect("index lock");
             indexes
@@ -466,12 +623,16 @@ impl MemberEndpoint {
         Ok(plain(line))
     }
 
-    fn exists(&self, inv: &Invocation<'_>, n: &str, p: &str) -> Result<Representation> {
+    async fn exists(&self, inv: &Invocation<'_>, n: &str, p: &str) -> Result<Representation> {
         require(inv, &read_index_scope(n), &format!("reading index `{n}`"))?;
         inv.depends_on(change_thread(n));
+        let restored = self.inner.restored(inv, n).await?;
         let held = {
             let indexes = self.inner.indexes.lock().expect("index lock");
-            indexes.get(n).is_some_and(|s| s.backend.contains(p))
+            restored.as_ref().map_or_else(
+                || indexes.get(n).is_some_and(|s| s.backend.contains(p)),
+                |snapshot| snapshot.members.contains_key(p),
+            )
         };
         Ok(plain(if held { "true" } else { "false" }.to_string()).cacheable())
     }
@@ -485,7 +646,7 @@ impl Endpoint for MemberEndpoint {
         match inv.request.verb {
             Verb::Sink => self.add(inv, n, p).await,
             Verb::Delete => self.remove(inv, n, p).await,
-            Verb::Exists => self.exists(inv, n, p),
+            Verb::Exists => self.exists(inv, n, p).await,
             other => Err(Error::InvalidArgument {
                 name: "verb".to_string(),
                 detail: format!("a member answers sink, delete and exists, not {other:?}"),
