@@ -258,10 +258,16 @@ impl IndexEndpoint {
         let factory = self.inner.factory(&declaration.backend)?.clone();
         let stored = self.inner.stored(inv, n).await?;
         let persistent = stored.mounted() && declaration.backend == FLAT;
+        let discarded_members = matches!(
+            stored,
+            Stored::File(_, State::Corrupt | State::Oversize | State::OversizeMembers)
+        );
         let members: Vec<String> = match &stored {
             Stored::File(_, State::Ready(prior)) => prior.members.keys().cloned().collect(),
             // Rebuilding replaces unreadable bytes rather than trusting a partial member list.
-            Stored::File(_, State::Corrupt | State::Oversize) => Vec::new(),
+            Stored::File(_, State::Corrupt | State::Oversize | State::OversizeMembers) => {
+                Vec::new()
+            }
             _ => self
                 .inner
                 .indexes
@@ -275,6 +281,10 @@ impl IndexEndpoint {
         let mut digest: Option<String> = None;
         let mut snapshot = persistent.then(|| Snapshot::empty(&declaration));
         let mut backend = (!persistent).then(|| factory(declaration.dimensions));
+        if let Some(snapshot) = &snapshot {
+            snapshot.check_rebuild_room(&members)?;
+            snapshot.current_digest(inv).await?;
+        }
         for passage in &members {
             let (got, hash, vector) = embed_passage(inv, &declaration, passage).await?;
             match &digest {
@@ -289,6 +299,7 @@ impl IndexEndpoint {
             }
             if let Some(snapshot) = &mut snapshot {
                 snapshot.insert(passage, hash, vector)?;
+                snapshot.check_room(None)?;
             } else if let Some(backend) = &mut backend {
                 backend.insert(passage, &vector);
             }
@@ -296,18 +307,30 @@ impl IndexEndpoint {
         let count_line = if let Some(mut snapshot) = snapshot {
             snapshot.digest.clone_from(&digest);
             snapshot.check_digest(inv).await?;
-            persistence::save(inv, n, &stored, Some(&snapshot)).await?;
+            persistence::save(
+                inv,
+                n,
+                &stored,
+                Some(&snapshot),
+                self.inner.snapshots.as_ref(),
+                true,
+            )
+            .await?;
             self.inner.indexes.lock().expect("index lock").remove(n);
             count(snapshot.members.len(), "member", "members")
         } else {
             let backend = backend.expect("volatile rebuild has a backend");
             let from_file = matches!(
                 stored,
-                Stored::File(_, State::Ready(_) | State::Corrupt | State::Oversize)
+                Stored::File(
+                    _,
+                    State::Ready(_) | State::Corrupt | State::Oversize | State::OversizeMembers
+                )
             );
             if from_file {
                 // A rebuild to a different backend retires the previous flat snapshot.
-                persistence::save(inv, n, &stored, None).await?;
+                persistence::save(inv, n, &stored, None, self.inner.snapshots.as_ref(), false)
+                    .await?;
             }
             let mut indexes = self.inner.indexes.lock().expect("index lock");
             let now: Vec<String> = indexes
@@ -335,8 +358,13 @@ impl IndexEndpoint {
             Some(d) => format!("digest {d}"),
             None => "no vectors".to_string(),
         };
+        let recovery = if discarded_members {
+            "; the unreadable member list was discarded, so add its passages again"
+        } else {
+            ""
+        };
         Ok(plain(format!(
-            "rebuilt index {n}: {count_line}, model {} {digest}\n",
+            "rebuilt index {n}: {count_line}, model {} {digest}{recovery}\n",
             declaration.model
         )))
     }
@@ -496,6 +524,9 @@ impl MemberEndpoint {
             }
             None => Snapshot::empty(declaration),
         };
+        snapshot.check_room(Some(p))?;
+        snapshot.current_digest(inv).await?;
+        persistence::hydrate(inv, &mut snapshot).await?;
         let (digest, hash, vector) = embed_passage(inv, declaration, p).await?;
         if let Some(held) = &snapshot.digest {
             if held != &digest {
@@ -512,7 +543,15 @@ impl MemberEndpoint {
         snapshot.insert(p, hash, vector)?;
         snapshot.set_max_k(declaration.max_k);
         announce(inv, n).await?;
-        persistence::save(inv, n, stored, Some(&snapshot)).await?;
+        persistence::save(
+            inv,
+            n,
+            stored,
+            Some(&snapshot),
+            self.inner.snapshots.as_ref(),
+            false,
+        )
+        .await?;
         announce(inv, n).await?;
         Ok(plain(format!(
             "{verb} {p} {preposition} index {n}: {}\n",
@@ -539,7 +578,15 @@ impl MemberEndpoint {
                 )));
             }
             announce(inv, n).await?;
-            persistence::save(inv, n, &stored, Some(&snapshot)).await?;
+            persistence::save(
+                inv,
+                n,
+                &stored,
+                Some(&snapshot),
+                self.inner.snapshots.as_ref(),
+                false,
+            )
+            .await?;
             announce(inv, n).await?;
             return Ok(plain(format!("removed {p} from index {n}: {members}\n")));
         }

@@ -60,8 +60,9 @@ Every sentence below is pinned by its words in `tests/faces.rs` (refusals by aut
   (`tests/backend.rs` and `tests/faces.rs` check it).
 - **Persistence refusals** name the index. Unreadable state says to rebuild. Oversized state
   says the byte limit and how to replace it. An unavailable digest or failed write says which
-  mount to check. A stale snapshot names both digests and says to rebuild. `tests/persistence.rs`
-  checks each of these sentences and the persisted description line.
+  mount to check, and a storage quota refusal names the index and the quota. An unavailable
+  state mount says to repair the mount before rebuilding. A rebuild that discards an unreadable
+  member list says to add its passages again. A stale state names both digests and says to rebuild. `tests/persistence.rs` checks these sentences and the persisted description line.
 
 ### Not ours to fix, still ours to report
 

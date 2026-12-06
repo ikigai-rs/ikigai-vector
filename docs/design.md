@@ -78,14 +78,15 @@ and its answer carries the digest. A name with no text behind it cannot be compu
 alone. So the member endpoint, which holds the text, is the caller. A direct `source` of an
 embedding name that is not cached is `NotFound`, naming the member endpoint as the way in.
 
-A host can persist flat indexes at `urn:vector:state:index:{n}`. One conditional atomic sink
-replaces both the member list and the embedding table keyed by `(digest, hash)`. A restart
-restores the snapshot without re-embedding the passages. This matters: re-embedding is the
-expensive step (section 5).
+A host can persist flat indexes with a member list at `urn:vector:state:index:{n}` and one
+entry per embedding at `urn:vector:stored-embedding:index:{n}:digest:{d}:hash:{h}`. Each
+embedding is written before the member list is conditionally replaced. A restart restores the
+index without re-embedding passages. This matters: re-embedding is the expensive step
+(section 5).
 
 ### Nearest: `urn:vector:nearest:index:{n}` (`text=`, `k=`)
 
-The query's text is embedded with the index's model unless the verified snapshot already holds an
+The query's text is embedded with the index's model unless the verified index already holds an
 embedding at its hash. The backend returns the `k` nearest members,
 and the answer is **passage names, never passage text**:
 
