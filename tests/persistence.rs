@@ -1,0 +1,428 @@
+mod common;
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use common::*;
+use ikigai_core::{
+    ArgSpec, Denial, Description, EndpointSpace, Error, FnEndpoint, ReprType, Representation,
+    UriTemplate, Verb,
+};
+use ikigai_vector::{
+    read_index_scope, write_index_scope, Vectors, MODEL_DIGEST_TEMPLATE, STATE_TEMPLATE,
+};
+
+const P1: &str = "vec:1,0,0,0";
+const P2: &str = "vec:0,1,0,0";
+
+#[derive(Clone, Default)]
+struct Mount {
+    files: Arc<Mutex<BTreeMap<String, Representation>>>,
+    reads: Arc<Mutex<Vec<String>>>,
+    fail_before_publish: Arc<AtomicBool>,
+}
+
+fn file(bytes: Vec<u8>) -> Representation {
+    Representation::new(ReprType::new("text/plain"), bytes).cacheable()
+}
+
+impl Mount {
+    fn host(&self) -> Host {
+        self.host_with(Vectors::new(), "flat")
+    }
+
+    fn host_with(&self, vectors: Vectors, backend: &str) -> Host {
+        let mount = self.clone();
+        Host::with_mounts(vectors.with_persistence(), backend, move |digest| {
+            let state = FnEndpoint::new("state", move |inv| {
+                let n = inv.bindings.get("n").unwrap();
+                if !inv.capability.allows(&write_index_scope(n))
+                    && (inv.request.verb == Verb::Sink
+                        || !inv.capability.allows(&read_index_scope(n)))
+                {
+                    return Err(Error::Denied(Denial::from(
+                        "this caller cannot access this state",
+                    )));
+                }
+                let mut files = mount.files.lock().unwrap();
+                if inv.request.verb == Verb::Source {
+                    mount.reads.lock().unwrap().push(n.to_string());
+                    return files
+                        .get(n)
+                        .cloned()
+                        .ok_or_else(|| Error::NotFound(n.to_string()));
+                }
+                let bytes = inv.inline_arg("content")?.to_vec();
+                let matches = match files.get(n) {
+                    Some(current) => {
+                        inv.inline_str("if-match").ok() == Some(&current.content_id().to_string())
+                    }
+                    None => inv.inline_str("if-none-match").ok() == Some("*"),
+                };
+                if !matches {
+                    return Err(Error::Conflict(format!("state of {n} changed")));
+                }
+                if mount.fail_before_publish.load(Ordering::SeqCst) {
+                    return Err(Error::Endpoint("staging did not finish".to_string()));
+                }
+                files.insert(n.to_string(), file(bytes));
+                Ok(file(Vec::new()))
+            })
+            .with_description(
+                Description::new("state")
+                    .verb(Verb::Source)
+                    .verb(Verb::Sink)
+                    .input(ArgSpec::new("n").class(XSD_STRING).binding())
+                    .input(ArgSpec::new("content").class(XSD_STRING).optional())
+                    .input(ArgSpec::new("if-match").class(XSD_STRING).optional())
+                    .input(ArgSpec::new("if-none-match").class(XSD_STRING).optional())
+                    .output("text/plain"),
+            );
+            let active_digest = FnEndpoint::new("model-digest", move |inv| {
+                let n = inv.bindings.get("n").unwrap();
+                if !inv.capability.allows(&read_index_scope(n))
+                    && !inv.capability.allows(&write_index_scope(n))
+                {
+                    return Err(Error::Denied(Denial::from(
+                        "this caller cannot read the digest",
+                    )));
+                }
+                assert_eq!(inv.inline_str("model")?, "m");
+                Ok(file(digest.lock().unwrap().as_bytes().to_vec()).depends_on(INSTALLED))
+            })
+            .with_description(
+                Description::new("model-digest")
+                    .verb(Verb::Source)
+                    .input(ArgSpec::new("n").class(XSD_STRING).binding())
+                    .input(ArgSpec::new("model").class(XSD_STRING))
+                    .input(ArgSpec::new("provider").class(XSD_STRING).optional())
+                    .output("text/plain"),
+            );
+            EndpointSpace::new()
+                .bind(UriTemplate::parse(STATE_TEMPLATE).unwrap(), state)
+                .bind(
+                    UriTemplate::parse(MODEL_DIGEST_TEMPLATE).unwrap(),
+                    active_digest,
+                )
+        })
+    }
+
+    fn bytes(&self, n: &str) -> Vec<u8> {
+        self.files.lock().unwrap()[n].bytes.to_vec()
+    }
+
+    fn replace(&self, n: &str, bytes: Vec<u8>) {
+        self.files
+            .lock()
+            .unwrap()
+            .insert(n.to_string(), file(bytes));
+    }
+}
+
+fn exists(host: &Host, n: &str, p: &str) -> Result<String, Error> {
+    host.issue(member(Verb::Exists, n, p), &reader(n))
+        .map(|r| text(&r))
+}
+
+fn describe(host: &Host, n: &str) -> Result<String, Error> {
+    host.issue(
+        request(Verb::Source, &format!("urn:vector:index:name:{n}"), &[]),
+        &reader(n),
+    )
+    .map(|r| text(&r))
+}
+
+#[test]
+fn members_survive_a_restart() {
+    let mount = Mount::default();
+    let first = mount.host();
+    first.put_passage("p1", P1);
+    first.put_passage("p2", P2);
+    first.put_passage("duplicate", P1);
+    for p in ["p1", "p2", "duplicate"] {
+        first.add("a", p, &writer("a")).unwrap();
+    }
+    let before = first.nearest("a", P1, "2", None, &reader("a")).unwrap();
+    let description = describe(&first, "a").unwrap();
+    assert!(description.ends_with("\nthe index is persisted\n"));
+    assert_eq!(first.embeds.load(Ordering::SeqCst), 2);
+
+    // New Vectors, kernel, declaration/passage maps and embed stub, same atomic mount.
+    let restarted = mount.host();
+    assert_eq!(exists(&restarted, "a", "p1").unwrap(), "true");
+    assert_eq!(describe(&restarted, "a").unwrap(), description);
+    assert_eq!(
+        restarted.nearest("a", P1, "2", None, &reader("a")).unwrap(),
+        before
+    );
+    assert_eq!(restarted.embeds.load(Ordering::SeqCst), 0);
+
+    let bytes = mount.bytes("a");
+    let data = String::from_utf8(bytes).unwrap();
+    assert_eq!(data.lines().next(), Some("ikigai-vector-state 1"));
+    assert!(!data.contains(P1));
+    assert!(!data.contains(P2));
+    let body: serde_json::Value = serde_json::from_str(data.lines().nth(2).unwrap()).unwrap();
+    assert_eq!(body["digest"], DIGEST);
+    let name = ikigai_vector::embedding_name("m", P1);
+    let hash = name.rsplit(':').next().unwrap();
+    assert_eq!(body["members"][passage("p1")], hash);
+    assert_eq!(body["members"][passage("duplicate")], hash);
+    assert_eq!(body["embeddings"].as_object().unwrap().len(), 2);
+
+    // A genuinely new query still needs its own embedding, never a passage re-embed.
+    restarted
+        .nearest("a", "new query", "1", None, &reader("a"))
+        .unwrap();
+    assert_eq!(*restarted.embedded.lock().unwrap(), ["new query"]);
+}
+
+#[test]
+fn changed_digest_refuses_until_rebuilt_and_delete_survives() {
+    let mount = Mount::default();
+    let first = mount.host();
+    first.put_passage("p1", P1);
+    first.put_passage("p2", P2);
+    first.add("a", "p1", &writer("a")).unwrap();
+    first.add("a", "p2", &writer("a")).unwrap();
+
+    let restarted = mount.host();
+    restarted.set_digest(OTHER_DIGEST);
+    let message = format!(
+        "index `a` holds vectors from model m digest {DIGEST}, but the current digest is \
+         {OTHER_DIGEST}; vectors from two digests are never compared, so rebuild it with `sink urn:vector:index:name:a`"
+    );
+    for result in [
+        describe(&restarted, "a"),
+        exists(&restarted, "a", "p1"),
+        restarted.nearest("a", P1, "1", None, &reader("a")),
+        restarted.add("a", "not-even-read", &writer("a")),
+    ] {
+        assert!(matches!(result, Err(Error::Conflict(detail)) if detail == message));
+    }
+    assert_eq!(restarted.embeds.load(Ordering::SeqCst), 0);
+    restarted.remove("a", "p2", &writer("a")).unwrap();
+    let after_delete = mount.host();
+    assert_eq!(exists(&after_delete, "a", "p1").unwrap(), "true");
+    assert_eq!(exists(&after_delete, "a", "p2").unwrap(), "false");
+    assert_eq!(after_delete.embeds.load(Ordering::SeqCst), 0);
+
+    restarted.put_passage("p1", P2);
+    restarted.rebuild("a", &writer("a")).unwrap();
+    assert_eq!(restarted.embeds.load(Ordering::SeqCst), 1);
+
+    let after = mount.host();
+    after.set_digest(OTHER_DIGEST);
+    assert_eq!(exists(&after, "a", "p2").unwrap(), "false");
+    assert_eq!(exists(&after, "a", "p1").unwrap(), "true");
+    assert!(describe(&after, "a").unwrap().contains(OTHER_DIGEST));
+    assert!(after
+        .nearest("a", P2, "1", None, &reader("a"))
+        .unwrap()
+        .contains("score 1.000000"));
+    assert_eq!(after.embeds.load(Ordering::SeqCst), 0);
+    // The stored answer is also invalidated when the model changes without a restart.
+    after.set_digest(DIGEST);
+    assert!(matches!(describe(&after, "a"), Err(Error::Conflict(_))));
+}
+
+#[test]
+fn corrupt_and_truncated_state_refuse_and_rebuild_repairs() {
+    let mount = Mount::default();
+    let first = mount.host();
+    first.put_passage("p1", P1);
+    first.add("a", "p1", &writer("a")).unwrap();
+    let good = mount.bytes("a");
+    let mut corrupt = good.clone();
+    let offset = corrupt.iter().rposition(|b| *b == b'1').unwrap();
+    corrupt[offset] = b'2';
+    for bytes in [corrupt, good[..good.len() - 1].to_vec()] {
+        mount.replace("a", bytes);
+        let restarted = mount.host();
+        for result in [
+            exists(&restarted, "a", "p1"),
+            describe(&restarted, "a"),
+            restarted.nearest("a", P1, "1", None, &reader("a")),
+            restarted.add("a", "p1", &writer("a")),
+            restarted.remove("a", "p1", &writer("a")),
+        ] {
+            assert!(matches!(result, Err(Error::Endpoint(detail)) if detail ==
+                "the stored state of index `a` cannot be read; rebuild it with `sink urn:vector:index:name:a` to repair it"));
+        }
+        assert_eq!(restarted.embeds.load(Ordering::SeqCst), 0);
+        restarted.rebuild("a", &writer("a")).unwrap();
+        assert_eq!(exists(&mount.host(), "a", "p1").unwrap(), "false");
+        assert!(describe(&mount.host(), "a")
+            .unwrap()
+            .contains("\n0 members\n"));
+    }
+}
+
+#[test]
+fn interrupted_replacement_preserves_the_previous_snapshot() {
+    let mount = Mount::default();
+    let host = mount.host();
+    host.put_passage("p1", P1);
+    host.put_passage("p2", P2);
+    host.add("a", "p1", &writer("a")).unwrap();
+    let before = mount.bytes("a");
+    mount.fail_before_publish.store(true, Ordering::SeqCst);
+    assert!(
+        matches!(host.add("a", "p2", &writer("a")), Err(Error::Endpoint(detail)) if detail
+        == "the stored state of index `a` could not be written; check its state mount")
+    );
+    assert_eq!(mount.bytes("a"), before);
+    assert_eq!(exists(&host, "a", "p2").unwrap(), "false");
+    assert_eq!(exists(&mount.host(), "a", "p1").unwrap(), "true");
+}
+
+#[test]
+fn indexes_never_read_each_others_state_and_writes_refuse_before_embedding() {
+    let mount = Mount::default();
+    let first = mount.host();
+    first.put_passage("p1", P1);
+    first.put_passage("p2", P2);
+    first.add("a", "p1", &writer("a")).unwrap();
+    first.add("b", "p2", &writer("b")).unwrap();
+
+    let restarted = mount.host();
+    mount.reads.lock().unwrap().clear();
+    assert_eq!(exists(&restarted, "a", "p1").unwrap(), "true");
+    assert_eq!(exists(&restarted, "a", "p2").unwrap(), "false");
+    assert!(mount.reads.lock().unwrap().iter().all(|n| n == "a"));
+    assert_eq!(exists(&restarted, "b", "p1").unwrap(), "false");
+    assert_eq!(exists(&restarted, "b", "p2").unwrap(), "true");
+
+    mount.reads.lock().unwrap().clear();
+    for cap in [reader("a"), writer("b")] {
+        assert!(matches!(
+            restarted.add("a", "p1", &cap),
+            Err(Error::Denied(_))
+        ));
+        assert!(matches!(
+            restarted.remove("a", "p1", &cap),
+            Err(Error::Denied(_))
+        ));
+        assert!(matches!(
+            restarted.rebuild("a", &cap),
+            Err(Error::Denied(_))
+        ));
+    }
+    assert!(mount.reads.lock().unwrap().is_empty());
+    assert_eq!(restarted.embeds.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn no_mount_leaves_indexes_volatile_even_when_persistence_is_enabled() {
+    for vectors in [Vectors::new(), Vectors::new().with_persistence()] {
+        let host = Host::with(vectors, "flat");
+        host.put_passage("p1", P1);
+        host.add("a", "p1", &writer("a")).unwrap();
+        assert!(describe(&host, "a")
+            .unwrap()
+            .ends_with("\nthe index is not persisted\n"));
+        assert_eq!(exists(&Host::new(), "a", "p1").unwrap(), "false");
+    }
+}
+
+#[test]
+fn a_different_backend_does_not_persist() {
+    let mount = Mount::default();
+    let vectors = || Vectors::new().with_backend("other", flat_factory());
+    let host = mount.host_with(vectors(), "other");
+    host.put_passage("p1", P1);
+    host.add("a", "p1", &writer("a")).unwrap();
+    assert!(describe(&host, "a")
+        .unwrap()
+        .ends_with("\nthe index is not persisted\n"));
+    assert!(mount.files.lock().unwrap().is_empty());
+    assert_eq!(
+        exists(&mount.host_with(vectors(), "other"), "a", "p1").unwrap(),
+        "false"
+    );
+}
+
+#[test]
+fn a_concurrent_commit_is_not_overwritten_by_a_stale_writer() {
+    let mount = Mount::default();
+    let first = mount.host();
+    first.put_passage("p1", P1);
+    first.put_passage("p2", P2);
+    first.add("a", "p1", &writer("a")).unwrap();
+    // Cache the old snapshot under the writer before a different kernel writes.
+    assert_eq!(
+        first.remove("a", "missing", &writer("a")).unwrap(),
+        "urn:example:passage:missing is not a member of index a: 1 member\n"
+    );
+    let second = mount.host();
+    second.remove("a", "p1", &writer("a")).unwrap();
+    assert!(matches!(
+        first.add("a", "p2", &writer("a")),
+        Err(Error::Conflict(_))
+    ));
+    let restarted = mount.host();
+    assert_eq!(exists(&restarted, "a", "p1").unwrap(), "false");
+    assert_eq!(exists(&restarted, "a", "p2").unwrap(), "false");
+}
+
+#[test]
+fn past_the_snapshot_limit_is_refused_in_words() {
+    let mount = Mount::default();
+    mount.replace("a", vec![0; ikigai_vector::MAX_STATE_BYTES + 1]);
+    let host = mount.host();
+    assert!(
+        matches!(describe(&host, "a"), Err(Error::Endpoint(detail)) if detail ==
+        "the stored state of index `a` exceeds 67108864 bytes; use fewer members or lower-dimensional embeddings, or rebuild it with `sink urn:vector:index:name:a` to replace it")
+    );
+    host.rebuild("a", &writer("a")).unwrap();
+    assert_eq!(exists(&mount.host(), "a", "p1").unwrap(), "false");
+}
+
+#[test]
+fn an_unavailable_digest_prevents_restoring_vectors() {
+    let mount = Mount::default();
+    let host = mount.host();
+    host.put_passage("p1", P1);
+    host.add("a", "p1", &writer("a")).unwrap();
+    let restarted = mount.host();
+    restarted.set_digest("");
+    assert!(
+        matches!(restarted.nearest("a", P1, "1", None, &reader("a")), Err(Error::Endpoint(detail)) if detail ==
+        "the current model digest of index `a` is unavailable; check its model digest mount")
+    );
+    assert_eq!(restarted.embeds.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn rebuilding_into_another_backend_retires_the_old_snapshot() {
+    let mount = Mount::default();
+    let host = mount.host_with(Vectors::new().with_backend("other", flat_factory()), "flat");
+    host.put_passage("p1", P1);
+    host.add("a", "p1", &writer("a")).unwrap();
+    host.declare("a", &declaration("other", Some(5)));
+    assert!(matches!(
+        host.add("a", "p1", &writer("a")),
+        Err(Error::Conflict(_))
+    ));
+    host.rebuild("a", &writer("a")).unwrap();
+    assert!(describe(&host, "a")
+        .unwrap()
+        .ends_with("\nthe index is not persisted\n"));
+    assert_eq!(exists(&host, "a", "p1").unwrap(), "true");
+    assert_eq!(
+        exists(
+            &mount.host_with(
+                Vectors::new().with_backend("other", flat_factory()),
+                "other"
+            ),
+            "a",
+            "p1"
+        )
+        .unwrap(),
+        "false"
+    );
+    host.declare("a", &declaration("flat", Some(5)));
+    host.rebuild("a", &writer("a")).unwrap();
+    assert_eq!(exists(&mount.host(), "a", "p1").unwrap(), "true");
+}
