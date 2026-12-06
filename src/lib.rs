@@ -80,7 +80,7 @@ mod persistence;
 
 pub use backend::{normalize, rank, Backend, BackendFactory, Flat, Hit, Score, FLAT};
 pub use declaration::{Declaration, DEFAULT_MAX_K, MAX_K_LIMIT};
-pub use persistence::MAX_STATE_BYTES;
+pub use persistence::{MAX_MEMBER_LIST_BYTES, MAX_STATE_BYTES};
 
 use declaration::DeclarationEndpoint;
 use embedding::EmbeddingEndpoint;
@@ -144,10 +144,15 @@ pub const FILE_TEMPLATE: &str = "urn:vector:file:path:{path}";
 /// The prefix of [`FILE_TEMPLATE`].
 pub const FILE_PREFIX: &str = "urn:vector:file:path:";
 
-/// Host mount for a flat index's atomic snapshot.
+/// Host mount for a flat index's atomic member list.
 pub const STATE_TEMPLATE: &str = "urn:vector:state:index:{n}";
 /// The prefix of [`STATE_TEMPLATE`].
 pub const STATE_PREFIX: &str = "urn:vector:state:index:";
+/// Host mount for an immutable embedding, partitioned by index, model digest and text hash.
+pub const STORED_EMBEDDING_TEMPLATE: &str =
+    "urn:vector:stored-embedding:index:{n}:digest:{d}:hash:{h}";
+/// The prefix of [`STORED_EMBEDDING_TEMPLATE`].
+pub const STORED_EMBEDDING_PREFIX: &str = "urn:vector:stored-embedding:index:";
 /// Host mount for the current model digest, without embedding any text.
 pub const MODEL_DIGEST_TEMPLATE: &str = "urn:vector:model-digest:index:{n}";
 /// The prefix of [`MODEL_DIGEST_TEMPLATE`].
@@ -183,8 +188,7 @@ pub(crate) const XSD_ANY_URI: &str = "http://www.w3.org/2001/XMLSchema#anyURI";
 /// from one `Vectors` serves the same indexes.
 ///
 /// An index is a **cache**, never a source of truth (design, section 1): it lives in this
-/// process by default. A host may opt in to restoring flat indexes from kernel mounts with
-/// [`Vectors::with_persistence`].
+/// process unless the host binds the persistence mounts for the built-in flat backend.
 ///
 /// ```
 /// use std::sync::Arc;
@@ -228,7 +232,7 @@ impl Vectors {
             inner: Arc::new(Inner {
                 backends: BTreeMap::from([(FLAT.to_string(), Flat::factory())]),
                 indexes: Mutex::new(BTreeMap::new()),
-                snapshots: None,
+                snapshots: Some(Mutex::default()),
                 built_in_flat: true,
             }),
         }
@@ -250,19 +254,6 @@ impl Vectors {
                     .filter(|_| kind != FLAT)
                     .map(|_| Mutex::default()),
                 built_in_flat: self.inner.built_in_flat && kind != FLAT,
-            }),
-        }
-    }
-
-    /// Use the host's snapshot and model digest mounts for indexes using the built-in flat
-    /// backend. Configure this before building a space. Like [`Self::with_backend`], this replaces the shared state.
-    pub fn with_persistence(self) -> Vectors {
-        Vectors {
-            inner: Arc::new(Inner {
-                backends: self.inner.backends.clone(),
-                indexes: Mutex::default(),
-                snapshots: self.inner.built_in_flat.then(Mutex::default),
-                built_in_flat: self.inner.built_in_flat,
             }),
         }
     }
@@ -341,10 +332,22 @@ impl Inner {
         }
         let stored = self.stored(inv, n).await?;
         let snapshot = stored.snapshot(n)?.cloned();
-        if let Some(snapshot) = &snapshot {
+        if let Some(snapshot) = snapshot {
             snapshot.check_digest(inv).await?;
+            let mut hydrated = (*snapshot).clone();
+            persistence::hydrate(inv, &mut hydrated).await?;
+            let hydrated = Arc::new(hydrated);
+            if let Some(cache) = &self.snapshots {
+                let mut cache = cache.lock().expect("snapshot cache lock");
+                if let Some((_, persistence::State::Ready(held))) = cache.get_mut(n) {
+                    if Arc::ptr_eq(held, &snapshot) {
+                        *held = hydrated.clone();
+                    }
+                }
+            }
+            return Ok(Some(hydrated));
         }
-        Ok(snapshot)
+        Ok(None)
     }
 
     pub(crate) fn factory(&self, kind: &str) -> Result<&BackendFactory> {
