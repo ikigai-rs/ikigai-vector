@@ -114,7 +114,9 @@ remains in memory. Other backends remain in memory.
   digest, and `h` is the lowercase SHA-256 of passage text. `source` returns `text/plain`;
   `sink` supports the same atomic conditional writes. The module creates an entry before
   publishing the member list. An interrupted write can leave an unreferenced entry. Rebuild can
-  replace a corrupt entry conditionally.
+  replace an entry conditionally. When an add or refresh encounters an existing valid entry for
+  the same digest and text hash, the stored vector wins. The model digest is limited to 127 bytes
+  so its hexadecimal name fits within a 255-byte file-name component.
 - `MODEL_DIGEST_TEMPLATE` (`urn:vector:model-digest:index:{n}`) returns the active digest as
   `text/plain` without embedding, given `model=` and an optional `provider=`. It must return the
   digest that the embedder would return for the same arguments.

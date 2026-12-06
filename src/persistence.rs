@@ -237,6 +237,9 @@ impl Snapshot {
         let got = std::str::from_utf8(&repr.bytes)
             .map_err(|_| unavailable())?
             .trim();
+        if got.len() > 127 {
+            return Err(Error::Endpoint(format!("the model digest of index `{n}` exceeds 127 bytes; use a shorter digest before rebuilding the index")));
+        }
         if !valid_digest(got) {
             return Err(unavailable());
         }
@@ -259,7 +262,7 @@ impl Snapshot {
 }
 
 fn valid_digest(value: &str) -> bool {
-    !value.is_empty() && value.len() <= 256 && value.bytes().all(|b| b.is_ascii_graphic())
+    !value.is_empty() && value.len() <= 127 && value.bytes().all(|b| b.is_ascii_graphic())
 }
 
 fn valid_hash(hash: &str) -> bool {
@@ -377,7 +380,7 @@ pub(crate) async fn hydrate(inv: &Invocation<'_>, snapshot: &mut Snapshot) -> Re
         if snapshot.embeddings.contains_key(hash) {
             continue;
         }
-        let target = embedding_target(&snapshot.index, digest, hash)?;
+        let target = embedding_target(&snapshot.index, digest, &hash)?;
         let repr = inv.source(&target).await.map_err(|e| match e {
             Error::Denied(_) | Error::DepthExceeded { .. } => e,
             Error::NotFound(_) => unreadable(&snapshot.index),
@@ -396,20 +399,24 @@ pub(crate) async fn hydrate(inv: &Invocation<'_>, snapshot: &mut Snapshot) -> Re
     Ok(())
 }
 
-async fn save_embeddings(inv: &Invocation<'_>, snapshot: &Snapshot, repair: bool) -> Result<()> {
+async fn save_embeddings(
+    inv: &Invocation<'_>,
+    snapshot: &mut Snapshot,
+    repair: bool,
+) -> Result<()> {
     let Some(digest) = snapshot.digest.as_deref() else {
         return Ok(());
     };
-    for hash in &snapshot.dirty {
+    for hash in snapshot.dirty.clone() {
         let vector = snapshot
             .embeddings
-            .get(hash)
+            .get(&hash)
             .ok_or_else(|| unreadable(&snapshot.index))?;
-        let bytes = embedding_bytes(&snapshot.index, digest, hash, vector)?;
+        let bytes = embedding_bytes(&snapshot.index, digest, &hash, vector)?;
         if bytes.len() > snapshot.dimensions.saturating_mul(16).saturating_add(1024) {
             return Err(too_large(&snapshot.index));
         }
-        let target = embedding_target(&snapshot.index, digest, hash)?;
+        let target = embedding_target(&snapshot.index, digest, &hash)?;
         let request = Request::new(Verb::Sink, target.clone())
             .with_arg("content", ArgRef::Inline(bytes.clone()))
             .with_arg("if-none-match", ArgRef::Inline(b"*".to_vec()));
@@ -421,17 +428,18 @@ async fn save_embeddings(inv: &Invocation<'_>, snapshot: &Snapshot, repair: bool
                     .await
                     .map_err(|_| unreadable(&snapshot.index))?;
                 if existing.bytes != bytes {
-                    if !repair
-                        || read_embedding(
+                    if !repair {
+                        let vector = read_embedding(
                             &snapshot.index,
                             digest,
-                            hash,
+                            &hash,
                             snapshot.dimensions,
                             &existing.bytes,
                         )
-                        .is_some()
-                    {
-                        return Err(unreadable(&snapshot.index));
+                        .ok_or_else(|| unreadable(&snapshot.index))?;
+                        snapshot.embeddings.insert(hash.clone(), Arc::new(vector));
+                        snapshot.flat = Arc::default();
+                        continue;
                     }
                     let replacement = Request::new(Verb::Sink, target.clone())
                         .with_arg("content", ArgRef::Inline(bytes))
@@ -510,17 +518,18 @@ pub(crate) async fn save(
     inv: &Invocation<'_>,
     n: &str,
     stored: &Stored,
-    snapshot: Option<&Snapshot>,
+    mut snapshot: Option<&mut Snapshot>,
     cache: Option<&Cache>,
     repair: bool,
 ) -> Result<()> {
-    if let Some(snapshot) = snapshot {
+    if let Some(snapshot) = snapshot.as_deref_mut() {
         save_embeddings(inv, snapshot, repair).await?;
     }
     let mut bytes = Bounded(VERSION.to_vec());
     bytes.0.resize(VERSION.len() + 65, b'\n');
     let start = bytes.0.len();
-    serde_json::to_writer(&mut bytes, &snapshot).map_err(|_| member_list_too_large(n))?;
+    serde_json::to_writer(&mut bytes, &snapshot.as_deref())
+        .map_err(|_| member_list_too_large(n))?;
     let checksum = sha256_hex(&bytes.0[start..]);
     bytes.0[VERSION.len()..start - 1].copy_from_slice(checksum.as_bytes());
     let request = Request::new(Verb::Sink, iri(&format!("{STATE_PREFIX}{n}"))?)

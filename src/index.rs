@@ -311,7 +311,7 @@ impl IndexEndpoint {
                 inv,
                 n,
                 &stored,
-                Some(&snapshot),
+                Some(&mut snapshot),
                 self.inner.snapshots.as_ref(),
                 true,
             )
@@ -547,7 +547,7 @@ impl MemberEndpoint {
             inv,
             n,
             stored,
-            Some(&snapshot),
+            Some(&mut snapshot),
             self.inner.snapshots.as_ref(),
             false,
         )
@@ -582,7 +582,7 @@ impl MemberEndpoint {
                 inv,
                 n,
                 &stored,
-                Some(&snapshot),
+                Some(&mut snapshot),
                 self.inner.snapshots.as_ref(),
                 false,
             )

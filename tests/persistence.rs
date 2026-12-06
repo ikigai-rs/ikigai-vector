@@ -669,3 +669,70 @@ fn an_oversized_member_list_is_refused_and_can_be_rebuilt() {
     host.rebuild("a", &writer("a")).unwrap();
     assert_eq!(exists(&mount.host(), "a", "p1").unwrap(), "false");
 }
+
+#[test]
+fn rebuild_repairs_a_well_formed_but_different_embedding() {
+    use sha2::{Digest, Sha256};
+    let mount = Mount::default();
+    let first = mount.host();
+    first.put_passage("p1", P1);
+    first.add("a", "p1", &writer("a")).unwrap();
+    let mut entries = mount.embeddings.lock().unwrap();
+    let entry = entries.values_mut().next().unwrap();
+    let bytes = &entry.bytes;
+    let body = bytes.splitn(3, |b| *b == b'\n').nth(2).unwrap();
+    let mut json: serde_json::Value = serde_json::from_slice(body).unwrap();
+    json["vector"] = serde_json::json!([0.0, 1.0, 0.0, 0.0]);
+    let body = serde_json::to_vec(&json).unwrap();
+    let checksum = Sha256::digest(&body)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let mut replacement = format!("ikigai-vector-embedding 1\n{checksum}\n").into_bytes();
+    replacement.extend(body);
+    *entry = file(replacement);
+    drop(entries);
+    let restart = mount.host();
+    restart.put_passage("p1", P1);
+    restart.rebuild("a", &writer("a")).unwrap();
+    assert_eq!(exists(&mount.host(), "a", "p1").unwrap(), "true");
+}
+
+#[test]
+fn digest_too_long_for_mount_is_refused_before_embedding() {
+    let mount = Mount::default();
+    let host = mount.host();
+    host.set_digest(&"x".repeat(128));
+    host.put_passage("p1", P1);
+    assert!(
+        matches!(host.add("a", "p1", &writer("a")), Err(Error::Endpoint(why)) if why.contains("digest") && why.contains("127"))
+    );
+    assert_eq!(host.embeds.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn adding_a_duplicate_text_reuses_a_valid_stored_embedding() {
+    use sha2::{Digest, Sha256};
+    let mount = Mount::default();
+    let first = mount.host();
+    first.put_passage("p1", P1);
+    first.add("a", "p1", &writer("a")).unwrap();
+    let mut entries = mount.embeddings.lock().unwrap();
+    let entry = entries.values_mut().next().unwrap();
+    let body = entry.bytes.splitn(3, |b| *b == b'\n').nth(2).unwrap();
+    let mut json: serde_json::Value = serde_json::from_slice(body).unwrap();
+    json["vector"] = serde_json::json!([0.0, 1.0, 0.0, 0.0]);
+    let body = serde_json::to_vec(&json).unwrap();
+    let checksum = Sha256::digest(&body)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let mut replacement = format!("ikigai-vector-embedding 1\n{checksum}\n").into_bytes();
+    replacement.extend(body);
+    *entry = file(replacement);
+    drop(entries);
+    let restart = mount.host();
+    restart.put_passage("p2", P1);
+    restart.add("a", "p2", &writer("a")).unwrap();
+    assert_eq!(exists(&mount.host(), "a", "p2").unwrap(), "true");
+}
