@@ -380,7 +380,7 @@ pub(crate) async fn hydrate(inv: &Invocation<'_>, snapshot: &mut Snapshot) -> Re
         if snapshot.embeddings.contains_key(hash) {
             continue;
         }
-        let target = embedding_target(&snapshot.index, digest, &hash)?;
+        let target = embedding_target(&snapshot.index, digest, hash)?;
         let repr = inv.source(&target).await.map_err(|e| match e {
             Error::Denied(_) | Error::DepthExceeded { .. } => e,
             Error::NotFound(_) => unreadable(&snapshot.index),
