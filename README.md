@@ -172,12 +172,11 @@ more members. These counts include the member list and hold after a restart.
 Over real `ikigai-fs` (`tests/fs_mount.rs`), each add still rewrites the member list, but an
 unchanged list reuses the in-memory snapshot regardless of the mount's media type. The old
 cache key assumed bare `text/plain`, so the `.v1` grammar's answer forced every prior embedding
-to be read again. Before adding write preflight, a debug build on macOS arm64 with rustc 1.100.1
-took 213.75 s for 5,000 adds,
-the first nearest after a restart took 7.67 s with zero model calls, one delete took 93.74 ms,
-and rebuilding 4,999 members took 47.58 s. The member list was 475,194 bytes and all files
-totaled 48,750,194 bytes. CI runs the filesystem test with 200 members. Run
-`cargo test --test fs_mount -- --ignored --nocapture` to measure 5,000 (set
+to be read again. In a debug run on macOS arm64 with rustc 1.100.1 and write preflight enabled,
+5,000 adds took 255.51 s, the first nearest after a restart took 7.51 s with zero model calls,
+one delete took 88.11 ms, and rebuilding 4,999 members took 101.75 s. The member list was
+475,194 bytes and all files totaled 48,750,194 bytes. CI runs the filesystem test with 200
+members. Run `cargo test --test fs_mount -- --ignored --nocapture` to measure 5,000 (set
 `VECTOR_FS_MEMBERS` for another count).
 
 Before embedding, a persisted add or rebuild checks the passage inputs, the known size limits,
