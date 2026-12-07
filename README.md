@@ -128,6 +128,8 @@ in plain text and as `vector:persisted` in Turtle.
   `text/plain` without embedding, given `model=` and an optional `provider=`. It must return the
   digest that the embedder would return for the same arguments.
 
+A mount that both accepts a Sink without content as an empty write and ignores `if-match` can lose the existing file during the write admission check.
+
 All three mounts run under the caller's capability. State and embedding `sink` require the exact
 index write grant; their `source` and digest `source` require either that grant or the exact index
 read grant. The host must not expose persisted vectors to a caller lacking the corresponding
@@ -141,11 +143,13 @@ Normal reads ignore unreferenced entries. An add of the same text may reuse one 
 replace it if unreadable. A rebuild also replaces an unreadable entry that its new list needs.
 Unreferenced entries do not count toward the active index's size limit.
 
-After publishing, collection reads and decodes the current list once if there are candidates
+After publishing, collection normally reads and decodes the current list once if there are candidates
 to remove. This adds at most one Source with an 8 MiB kernel byte budget, regardless of the
-number of deletes. If the list cannot be read or decoded, nothing in that batch is deleted.
-Collection never deletes an entry named by the list it just read. A concurrent writer can
-publish a different list any time from that read through the last Delete in the batch.
+number of deletes. If the run has less than 8 MiB remaining, it instead uses the list it just
+published, avoiding a second whole-list read after restart hydration. If the list cannot be read or decoded, nothing in that batch is deleted.
+Collection never deletes an entry named by the list it observed. A concurrent writer can
+publish a different list any time from that observation through the last Delete in the batch;
+when using the published list, that window starts at publication.
 Collection can also race a writer that reuses an entry before publishing its list. The mount
 does not coordinate those operations atomically. The next successful write to the same index
 in the same `Vectors` instance retries unsuccessful removals against a fresh list. Those retry
@@ -164,7 +168,8 @@ write.
 
 The conservative counts below assume distinct text, passage names of at most 40 bytes,
 120 bytes per list row, and 4,096 bytes of list overhead. Smaller vectors or shared text can fit
-more members. These counts include the member list and hold after a restart.
+more members. These counts include the member list and hold after a restart. The 4,995-member restart test
+uses crafted maximum-size entries on an in-memory stub mount.
 
 | Dimensions | Members that fit at the largest entry size |
 |---|---|

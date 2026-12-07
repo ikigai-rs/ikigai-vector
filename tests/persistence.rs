@@ -30,6 +30,12 @@ struct Mount {
     retry_list_reads: Arc<Mutex<usize>>,
     retry_reads: Arc<Mutex<usize>>,
     fail_delete: Arc<AtomicBool>,
+    delete_not_found: Arc<AtomicBool>,
+    published: Arc<AtomicBool>,
+    collection_observed: Arc<Mutex<Vec<(u64, u32)>>>,
+    collection_reply: Arc<Mutex<Option<Result<Representation, Error>>>>,
+    accept_empty_body: Arc<AtomicBool>,
+    absent_body_conditions: Arc<Mutex<Vec<bool>>>,
     entry_reads: Arc<AtomicUsize>,
     typed_state: bool,
     deny_entry_hash: Arc<Mutex<Option<String>>>,
@@ -75,6 +81,16 @@ impl Mount {
                 }
                 let mut files = mount.files.lock().unwrap();
                 if inv.request.verb == Verb::Source {
+                    if mount.published.swap(false, Ordering::SeqCst) {
+                        mount.collection_observed.lock().unwrap().push((
+                            inv.memory_budget().unwrap().remaining(),
+                            inv.retry_budget()
+                                .map_or(u32::MAX, |budget| budget.remaining()),
+                        ));
+                        if let Some(reply) = mount.collection_reply.lock().unwrap().take() {
+                            return reply;
+                        }
+                    }
                     if mount.fail_read.load(Ordering::SeqCst) {
                         return Err(Error::Endpoint("mount read failed".into()));
                     }
@@ -108,7 +124,20 @@ impl Mount {
                 {
                     return Err(Error::NotFound(n.to_owned()));
                 }
-                let bytes = inv.inline_arg("content")?.to_vec();
+                let bytes = match inv.inline_arg("content") {
+                    Ok(bytes) => bytes.to_vec(),
+                    Err(error) => {
+                        mount
+                            .absent_body_conditions
+                            .lock()
+                            .unwrap()
+                            .push(inv.request.args.contains_key("if-match"));
+                        if !mount.accept_empty_body.load(Ordering::SeqCst) {
+                            return Err(error);
+                        }
+                        Vec::new()
+                    }
+                };
                 let matches = match files.get(n) {
                     Some(current) => {
                         mount.ignore_state_if_match.load(Ordering::SeqCst)
@@ -132,6 +161,7 @@ impl Mount {
                     file(bytes)
                 };
                 files.insert(n.to_string(), published);
+                mount.published.store(true, Ordering::SeqCst);
                 if let Some(concurrent) = mount.after_publish.lock().unwrap().take() {
                     files.insert(n.to_string(), concurrent);
                 }
@@ -176,6 +206,10 @@ impl Mount {
                     return entries.get(&key).cloned().ok_or(Error::NotFound(key));
                 }
                 if inv.request.verb == Verb::Delete {
+                    if embedding_mount.delete_not_found.load(Ordering::SeqCst) {
+                        entries.remove(&key);
+                        return Err(Error::NotFound(key));
+                    }
                     if embedding_mount.fail_delete.load(Ordering::SeqCst) {
                         return Err(Error::Denied("the caller lacks the delete grant".into()));
                     }
@@ -1726,4 +1760,101 @@ fn collection_retries_are_bounded_and_notice_counts_all_waiting() {
     let answer = host.add("a", "p1", &writer("a")).unwrap();
     assert!(!answer.contains("could not be removed"), "{answer}");
     assert_eq!(mount.embeddings.lock().unwrap().len(), 9);
+}
+
+fn collection_fixture() -> (Mount, Host) {
+    let mount = Mount {
+        typed_state: true,
+        ..Mount::default()
+    };
+    let host = mount.host();
+    host.put_passage("p1", P1);
+    host.add("a", "p1", &writer("a")).unwrap();
+    mount.published.store(false, Ordering::SeqCst);
+    mount.collection_observed.lock().unwrap().clear();
+    (mount, host)
+}
+
+#[test]
+fn collection_reads_with_bounded_memory_and_no_retries() {
+    let (mount, mut host) = collection_fixture();
+    let dummy = ikigai_core::Kernel::new(Arc::new(EndpointSpace::new()));
+    host.kernel = std::mem::replace(&mut host.kernel, dummy).with_retry_budget(3, 3);
+    futures::executor::block_on(host.kernel.issue_with_context(
+        member(Verb::Delete, "a", "p1"),
+        &writer("a"),
+        ikigai_core::IssueContext::new().with_retry_limit(3),
+    ))
+    .unwrap();
+    let observed = mount.collection_observed.lock().unwrap();
+    assert_eq!(observed.len(), 1);
+    assert!(observed[0].0 <= ikigai_vector::MAX_MEMBER_LIST_BYTES as u64);
+    assert_eq!(observed[0].1, 0);
+}
+
+#[test]
+fn collection_keeps_every_candidate_when_the_list_is_unreadable_or_corrupt() {
+    for reply in [
+        Err(Error::Endpoint("read failed".into())),
+        Ok(file(b"corrupt".to_vec())),
+    ] {
+        let (mount, host) = collection_fixture();
+        *mount.collection_reply.lock().unwrap() = Some(reply);
+        let answer = host.remove("a", "p1", &writer("a")).unwrap();
+        assert!(
+            answer.contains("1 stored entry could not be removed"),
+            "{answer}"
+        );
+        assert_eq!(mount.embeddings.lock().unwrap().len(), 1);
+    }
+}
+
+#[test]
+fn collection_rejects_a_list_over_its_limit_even_if_it_decodes() {
+    let (mount, host) = collection_fixture();
+    // Whitespace after a valid JSON body preserves its checksum only when included in it.
+    let mut body = serde_json::to_vec(&serde_json::Value::Null).unwrap();
+    body.resize(ikigai_vector::MAX_MEMBER_LIST_BYTES, b' ');
+    *mount.collection_reply.lock().unwrap() =
+        Some(Ok(file(versioned_body("ikigai-vector-state 1", &body))));
+    let answer = host.remove("a", "p1", &writer("a")).unwrap();
+    assert!(
+        answer.contains("1 stored entry could not be removed"),
+        "{answer}"
+    );
+    assert_eq!(mount.embeddings.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn collection_treats_a_missing_entry_as_removed() {
+    let (mount, host) = collection_fixture();
+    mount.delete_not_found.store(true, Ordering::SeqCst);
+    let answer = host.remove("a", "p1", &writer("a")).unwrap();
+    assert!(!answer.contains("could not be removed"), "{answer}");
+    assert!(mount.embeddings.lock().unwrap().is_empty());
+}
+
+#[test]
+fn bodyless_check_sends_if_match_and_refuses_a_mount_that_accepts_it() {
+    let mount = Mount::default();
+    let host = mount.host();
+    host.put_passage("p1", P1);
+    host.add("a", "p1", &writer("a")).unwrap();
+    assert!(!mount.bytes("a").is_empty());
+    let restart = mount.host();
+    restart.put_passage("p1", P1);
+    mount.absent_body_conditions.lock().unwrap().clear();
+    mount.accept_empty_body.store(true, Ordering::SeqCst);
+    mount.ignore_state_if_match.store(true, Ordering::SeqCst);
+    let why = restart
+        .add("a", "p1", &writer("a"))
+        .unwrap_err()
+        .to_string();
+    assert!(why.contains("could not be written"), "{why}");
+    assert_eq!(restart.embeds.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        mount.absent_body_conditions.lock().unwrap().as_slice(),
+        [true]
+    );
+    assert!(mount.bytes("a").is_empty());
 }
