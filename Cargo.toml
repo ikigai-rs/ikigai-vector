@@ -1,6 +1,6 @@
 [package]
 name = "ikigai-vector"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 # Measured (ledger #4176): oxrdf 0.3.5 and oxttl 0.2.5 (and the oxigraph crates beside them)
 # require 1.87, so rustc 1.86 refuses the build; clippy -D warnings and the tests pass on 1.87.
@@ -24,6 +24,8 @@ async-trait = "0.1"
 # written, by the JSON library core already links; nothing is written by hand. 1.0 is the
 # floor of everything used here (`Value`, `json!`, `to_vec`).
 serde_json = "1"
+# The versioned member list and embedding files use derived, strict JSON shapes.
+serde = { version = "1", features = ["derive"] }
 # `{h}` in an embedding's name is the SHA-256 of the passage text (design, section 1).
 # Core's digests are BLAKE3, so the standard needs this crate; 0.10.9 is the version the
 # ecosystem's locks already hold. ⚠ `"0.10.9"` is `<0.11.0`.
@@ -45,3 +47,6 @@ getrandom = { version = "0.3", features = ["wasm_js"] }
 futures = "0.3"
 # The module recipe as one test (`tests/conformance.rs`); 0.16 uses core 0.5.
 ikigai-conformance = "0.16.0"
+# The persistence mounts over a real file module (`tests/fs_mount.rs`): staging, rename and the
+# conditional sink, which the in-memory stub only imitates. 0.7 uses core 0.5.
+ikigai-fs = "0.7.0"

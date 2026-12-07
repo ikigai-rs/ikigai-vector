@@ -9,7 +9,7 @@
 <https://ikigai-rs.dev/ns/vector> a owl:Ontology ;
     rdfs:label "ikigai-vector vocabulary"@en ;
     rdfs:comment "Terms for vector search served as ikigai resources: index declarations, index descriptions and nearest-passage answers that name passages and never carry their text."@en ;
-    owl:versionInfo "0.1.1" .
+    owl:versionInfo "0.1.2" .
 
 vector:IndexDeclaration a rdfs:Class ;
     rdfs:isDefinedBy <https://ikigai-rs.dev/ns/vector> ;
@@ -72,6 +72,13 @@ vector:exact a rdf:Property ;
     rdfs:isDefinedBy <https://ikigai-rs.dev/ns/vector> ;
     rdfs:label "exact"@en ;
     rdfs:comment "Whether an index's answers are exact. An approximate backend says false."@en ;
+    rdfs:range xsd:boolean .
+
+vector:persisted a rdf:Property ;
+    rdfs:isDefinedBy <https://ikigai-rs.dev/ns/vector> ;
+    rdfs:label "persisted"@en ;
+    rdfs:comment "Whether the index's members and embeddings are persisted through host-bound storage."@en ;
+    rdfs:domain vector:Index ;
     rdfs:range xsd:boolean .
 
 vector:modelDigest a rdf:Property ;

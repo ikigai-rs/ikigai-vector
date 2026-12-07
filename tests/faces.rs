@@ -161,6 +161,7 @@ fn an_empty_index_answers_no_passages() {
             // The SHA-256 of nothing.
             "member list sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
             "k at most 5",
+            "the index is not persisted",
             "",
         ]
         .join("\n")
@@ -185,6 +186,7 @@ fn the_index_and_declaration_faces() {
             "2 members",
             "member list sha256:710028d74100a477e9724af77428b9400d72c37e424c68986699111c80bf5709",
             "k at most 5",
+            "the index is not persisted",
             "",
         ]
         .join("\n")
@@ -195,6 +197,7 @@ fn the_index_and_declaration_faces() {
         format!("{i} <{V}declaration> <urn:vector:declaration:index:a>"),
         format!("{i} <{V}backend> \"flat\""),
         format!("{i} <{V}exact> \"true\"^^<{XSD}boolean>"),
+        format!("{i} <{V}persisted> \"false\"^^<{XSD}boolean>"),
         format!("{i} <{V}model> \"m\""),
         format!("{i} <{V}dimensions> \"4\"^^<{XSD}integer>"),
         format!("{i} <{V}memberCount> \"2\"^^<{XSD}integer>"),

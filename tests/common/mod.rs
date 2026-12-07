@@ -42,11 +42,14 @@ pub fn passage(id: &str) -> String {
     format!("urn:example:passage:{id}")
 }
 
+type PassageReplacement = Arc<Mutex<Option<(String, String)>>>;
+
 pub struct Host {
     pub vectors: Vectors,
     pub kernel: Kernel,
     pub files: Arc<Mutex<BTreeMap<String, String>>>,
     pub passages: Arc<Mutex<BTreeMap<String, String>>>,
+    pub replace_passage_after_read: PassageReplacement,
     pub digest: Arc<Mutex<String>>,
     /// Every text the embed stub was handed, in order.
     pub embedded: Arc<Mutex<Vec<String>>>,
@@ -61,11 +64,20 @@ impl Host {
 
     /// A host over `vectors`, with indexes `a` and `b` declared with `backend`.
     pub fn with(vectors: Vectors, backend: &str) -> Host {
+        Self::with_mounts(vectors, backend, |_| EndpointSpace::new())
+    }
+
+    pub fn with_mounts(
+        vectors: Vectors,
+        backend: &str,
+        mounts: impl FnOnce(Arc<Mutex<String>>) -> EndpointSpace,
+    ) -> Host {
         let files = Arc::new(Mutex::new(BTreeMap::from([
             ("index/a.ttl".to_string(), declaration(backend, Some(5))),
             ("index/b.ttl".to_string(), declaration(backend, None)),
         ])));
         let passages = Arc::new(Mutex::new(BTreeMap::<String, String>::new()));
+        let replace_passage_after_read: PassageReplacement = Arc::default();
         let digest = Arc::new(Mutex::new(DIGEST.to_string()));
         let embedded = Arc::new(Mutex::new(Vec::new()));
         let embeds = Arc::new(AtomicUsize::new(0));
@@ -92,16 +104,22 @@ impl Host {
         };
         let text_of = {
             let passages = passages.clone();
+            let replacement = replace_passage_after_read.clone();
             FnEndpoint::new("passage", move |inv| {
                 let id = inv.bindings.get("id").unwrap_or_default();
-                match passages.lock().unwrap().get(id) {
-                    Some(text) => Ok(Representation::new(
-                        ReprType::new("text/plain"),
-                        text.as_bytes().to_vec(),
-                    )
-                    .cacheable()),
-                    None => Err(Error::NotFound(format!("no passage {id}"))),
+                let mut passages = passages.lock().unwrap();
+                let Some(text) = passages.get(id) else {
+                    return Err(Error::NotFound(format!("no passage {id}")));
+                };
+                let repr =
+                    Representation::new(ReprType::new("text/plain"), text.as_bytes().to_vec());
+                let mut replacement = replacement.lock().unwrap();
+                if replacement.as_ref().is_some_and(|(target, _)| target == id) {
+                    let (_, next) = replacement.take().unwrap();
+                    passages.insert(id.to_owned(), next);
+                    return Ok(repr);
                 }
+                Ok(repr.cacheable())
             })
             .with_description(
                 Description::new("passage")
@@ -119,20 +137,29 @@ impl Host {
                 let text = inv.inline_str("text")?.to_string();
                 embeds.fetch_add(1, Ordering::SeqCst);
                 embedded.lock().unwrap().push(text.clone());
-                let vector: Vec<f64> = match text.strip_prefix("vec:") {
-                    Some(values) => values
-                        .split(',')
-                        .map(|v| v.trim().parse::<f64>().expect("a number"))
-                        .collect(),
-                    None => {
-                        let hash = ikigai_vector::embedding_name("x", &text);
-                        let hex = hash.rsplit(':').next().unwrap();
-                        (0..4)
-                            .map(|i| {
-                                let byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap();
-                                f64::from(byte) - 127.5
-                            })
-                            .collect()
+                let vector: Vec<f64> = if text.starts_with("vec65536:") {
+                    (0..65536).map(|i| f64::from(i % 251) - 125.5).collect()
+                } else if text.starts_with("vec768:") {
+                    (0..768)
+                        .map(|i| f64::from((i * 97 % 251) as u32) - 125.5)
+                        .collect()
+                } else {
+                    match text.strip_prefix("vec:") {
+                        Some(values) => values
+                            .split(',')
+                            .map(|v| v.trim().parse::<f64>().expect("a number"))
+                            .collect(),
+                        None => {
+                            let hash = ikigai_vector::embedding_name("x", &text);
+                            let hex = hash.rsplit(':').next().unwrap();
+                            (0..4)
+                                .map(|i| {
+                                    let byte =
+                                        u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap();
+                                    f64::from(byte) - 127.5
+                                })
+                                .collect()
+                        }
                     }
                 };
                 let body = serde_json::json!({
@@ -157,7 +184,7 @@ impl Host {
                     .output("application/json"),
             )
         };
-        let mounts = EndpointSpace::new()
+        let mounts = mounts(digest.clone())
             .bind(
                 UriTemplate::parse(ikigai_vector::FILE_TEMPLATE).unwrap(),
                 file,
@@ -174,6 +201,7 @@ impl Host {
             kernel,
             files,
             passages,
+            replace_passage_after_read,
             digest,
             embedded,
             embeds,
@@ -294,4 +322,23 @@ pub fn reader(n: &str) -> Capability {
 /// A factory the backend test can wrap.
 pub fn flat_factory() -> BackendFactory {
     ikigai_vector::Flat::factory()
+}
+
+pub fn stored_json(bytes: &[u8]) -> serde_json::Value {
+    serde_json::from_slice(bytes.splitn(3, |b| *b == b'\n').nth(2).unwrap()).unwrap()
+}
+
+pub fn versioned_json(header: &str, json: &serde_json::Value) -> Vec<u8> {
+    versioned_body(header, &serde_json::to_vec(json).unwrap())
+}
+
+pub fn versioned_body(header: &str, body: &[u8]) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let checksum = Sha256::digest(body)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let mut bytes = format!("{header}\n{checksum}\n").into_bytes();
+    bytes.extend_from_slice(body);
+    bytes
 }

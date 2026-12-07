@@ -76,9 +76,11 @@ mod declaration;
 mod embedding;
 mod index;
 mod nearest;
+mod persistence;
 
 pub use backend::{normalize, rank, Backend, BackendFactory, Flat, Hit, Score, FLAT};
 pub use declaration::{Declaration, DEFAULT_MAX_K, MAX_K_LIMIT};
+pub use persistence::{MAX_MEMBER_LIST_BYTES, MAX_STATE_BYTES};
 
 use declaration::DeclarationEndpoint;
 use embedding::EmbeddingEndpoint;
@@ -142,6 +144,20 @@ pub const FILE_TEMPLATE: &str = "urn:vector:file:path:{path}";
 /// The prefix of [`FILE_TEMPLATE`].
 pub const FILE_PREFIX: &str = "urn:vector:file:path:";
 
+/// Host mount for a flat index's atomic member list.
+pub const STATE_TEMPLATE: &str = "urn:vector:state:index:{n}";
+/// The prefix of [`STATE_TEMPLATE`].
+pub const STATE_PREFIX: &str = "urn:vector:state:index:";
+/// Host mount for an immutable embedding, partitioned by index, model digest and text hash.
+pub const STORED_EMBEDDING_TEMPLATE: &str =
+    "urn:vector:stored-embedding:index:{n}:digest:{d}:hash:{h}";
+/// The prefix of [`STORED_EMBEDDING_TEMPLATE`].
+pub const STORED_EMBEDDING_PREFIX: &str = "urn:vector:stored-embedding:index:";
+/// Host mount for the current model digest, without embedding any text.
+pub const MODEL_DIGEST_TEMPLATE: &str = "urn:vector:model-digest:index:{n}";
+/// The prefix of [`MODEL_DIGEST_TEMPLATE`].
+pub const MODEL_DIGEST_PREFIX: &str = "urn:vector:model-digest:index:";
+
 /// The embedding endpoint a host binds (ikigai-llm's).
 pub const LLM_EMBED: &str = "urn:llm:embed";
 
@@ -172,8 +188,8 @@ pub(crate) const XSD_ANY_URI: &str = "http://www.w3.org/2001/XMLSchema#anyURI";
 /// from one `Vectors` serves the same indexes.
 ///
 /// An index is a **cache**, never a source of truth (design, section 1): it lives in this
-/// process, and a host that restarts re-adds its members (their embeddings come back from the
-/// kernel's cache while it holds them, or from the model).
+/// process by default. A host may opt in to restoring flat indexes from kernel mounts with
+/// [`Vectors::with_persistence`]; the opt-in takes effect only where the state mount is bound.
 ///
 /// ```
 /// use std::sync::Arc;
@@ -192,6 +208,8 @@ pub struct Vectors {
 pub(crate) struct Inner {
     backends: BTreeMap<String, BackendFactory>,
     pub(crate) indexes: Mutex<BTreeMap<String, IndexState>>,
+    snapshots: Option<persistence::Cache>,
+    built_in_flat: bool,
 }
 
 /// One built index: the declaration it was built from, the model digest of its vectors, and the
@@ -215,6 +233,8 @@ impl Vectors {
             inner: Arc::new(Inner {
                 backends: BTreeMap::from([(FLAT.to_string(), Flat::factory())]),
                 indexes: Mutex::new(BTreeMap::new()),
+                snapshots: None,
+                built_in_flat: true,
             }),
         }
     }
@@ -228,6 +248,28 @@ impl Vectors {
             inner: Arc::new(Inner {
                 backends,
                 indexes: Mutex::new(BTreeMap::new()),
+                snapshots: self
+                    .inner
+                    .snapshots
+                    .as_ref()
+                    .filter(|_| kind != FLAT)
+                    .map(|_| persistence::Cache::default()),
+                built_in_flat: self.inner.built_in_flat && kind != FLAT,
+            }),
+        }
+    }
+
+    /// Use the host's state, stored-embedding and model digest mounts for indexes using the
+    /// built-in flat backend. Off by default. Configure this before building a space: like
+    /// [`Self::with_backend`], it replaces the shared state. With no state mount bound, an index
+    /// stays in memory even after this call.
+    pub fn with_persistence(self) -> Vectors {
+        Vectors {
+            inner: Arc::new(Inner {
+                backends: self.inner.backends.clone(),
+                indexes: Mutex::default(),
+                snapshots: self.inner.built_in_flat.then(persistence::Cache::default),
+                built_in_flat: self.inner.built_in_flat,
             }),
         }
     }
@@ -237,9 +279,10 @@ impl Vectors {
         self.inner.backends.keys().cloned().collect()
     }
 
-    /// Everything index `n`'s backend holds ([`Backend::entries`]): passage names and vectors,
-    /// ascending by name, or `None` before the index is built. For a host's diagnostics and for
-    /// the backend conformance test, which checks against it that no text is kept; never served.
+    /// Everything index `n`'s volatile backend holds ([`Backend::entries`]): passage names and
+    /// vectors, ascending by name. Returns `None` for unbuilt and persisted indexes. For a host's
+    /// diagnostics and for the backend conformance test, which checks that no text is kept.
+    /// This never opens a snapshot or serves a resource.
     pub fn held(&self, n: &str) -> Option<Vec<(String, Vec<f32>)>> {
         let indexes = self.inner.indexes.lock().expect("index lock");
         indexes.get(n).map(|state| state.backend.entries())
@@ -277,6 +320,69 @@ impl Vectors {
 }
 
 impl Inner {
+    pub(crate) async fn stored(
+        &self,
+        inv: &Invocation<'_>,
+        n: &str,
+    ) -> Result<persistence::Stored> {
+        match &self.snapshots {
+            Some(cache) => persistence::load(inv, cache, n).await,
+            None => Ok(persistence::Stored::Unmounted),
+        }
+    }
+
+    pub(crate) async fn restored(
+        &self,
+        inv: &Invocation<'_>,
+        n: &str,
+    ) -> Result<Option<Arc<persistence::Snapshot>>> {
+        // A non-flat backend remains entirely in memory.
+        if self
+            .indexes
+            .lock()
+            .expect("index lock")
+            .get(n)
+            .is_some_and(|state| state.declaration.backend != FLAT)
+        {
+            return Ok(None);
+        }
+        // A listed entry that is gone may have been collected by a writer that published a
+        // newer member list after this one was read: re-read the list once, then refuse.
+        let mut partial = None;
+        loop {
+            let stored = self.stored(inv, n).await?;
+            let Some(snapshot) = stored.snapshot(n)?.cloned() else {
+                return Ok(None);
+            };
+            snapshot.check_digest(inv).await?;
+            let mut hydrated = (*snapshot).clone();
+            if let Some(prior) = &partial {
+                hydrated.reuse_hydrated(prior);
+            }
+            match persistence::hydrate_or_missing(inv, &mut hydrated).await? {
+                persistence::Hydration::Complete => {}
+                _ if partial.is_none() => {
+                    partial = Some(hydrated);
+                    continue;
+                }
+                persistence::Hydration::Missing(hash) => {
+                    return Err(persistence::missing_entry(n, &hash));
+                }
+                persistence::Hydration::Retry => return Err(persistence::retry_read(n)),
+            }
+            let hydrated = Arc::new(hydrated);
+            if let Some(cache) = &self.snapshots {
+                let mut cache = cache.lists.lock().expect("snapshot cache lock");
+                if let Some((_, persistence::State::Ready(held))) = cache.get_mut(n) {
+                    if Arc::ptr_eq(held, &snapshot) {
+                        *held = hydrated.clone();
+                    }
+                }
+            }
+            return Ok(Some(hydrated));
+        }
+    }
+
     pub(crate) fn factory(&self, kind: &str) -> Result<&BackendFactory> {
         self.backends.get(kind).ok_or_else(|| {
             let offered: Vec<&str> = self.backends.keys().map(String::as_str).collect();
