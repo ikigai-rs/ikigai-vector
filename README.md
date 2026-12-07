@@ -176,9 +176,9 @@ more members. These counts include the member list and hold after a restart.
 Over real `ikigai-fs` (`tests/fs_mount.rs`), an unchanged list reuses the in-memory snapshot
 regardless of the mount's media type, so regular adds do not reread the earlier embeddings.
 Each add still grows with the member list it reads and rewrites. In the 5,000-member,
-768-dimensional filesystem run on macOS arm64 (debug, rustc 1.100.1), the add at 100 members
-took about 11 ms and the add at 2,000 took about 40 ms. These are individual measurements, not
-latency bounds. CI runs the filesystem test with 200 such members and a 1,000-member collection
+768-dimensional filesystem run on macOS arm64 (debug, rustc 1.100.1), all 5,000 adds took
+205.62 s. The add at 100 members took about 11 ms and the add at 2,000 took about 40 ms.
+These are individual measurements, not latency bounds. CI runs the filesystem test with 200 such members and a 1,000-member collection
 test. Run `cargo test --test fs_mount -- --ignored --nocapture` to time all 5,000 adds, a restart,
 a delete and both kinds of rebuild. Set `VECTOR_FS_MEMBERS` for another count.
 
