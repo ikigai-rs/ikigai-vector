@@ -519,3 +519,28 @@ fn refresh_with_charged_mount(count: usize, budget: Option<u64>) {
     assert!(!entry_dir.join(format!("{:064x}.v1", 0)).exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn ikigai_fs_path_walk_retry_sentence_matches_the_compatibility_shim() {
+    let output = std::process::Command::new(env!("CARGO"))
+        .args(["metadata", "--offline", "--format-version=1"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let manifest = metadata["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|package| package["name"] == "ikigai-fs" && package["version"] == "0.7.0")
+        .unwrap()["manifest_path"]
+        .as_str()
+        .unwrap();
+    let source =
+        std::fs::read_to_string(Path::new(manifest).parent().unwrap().join("src/lib.rs")).unwrap();
+    assert!(source.contains("`{iri}` changed on disk while the request was being served; retry"));
+}
