@@ -46,3 +46,6 @@ getrandom = { version = "0.3", features = ["wasm_js"] }
 futures = "0.3"
 # The module recipe as one test (`tests/conformance.rs`); 0.16 uses core 0.5.
 ikigai-conformance = "0.16.0"
+# The persistence mounts over a real file module (`tests/fs_mount.rs`): staging, rename and the
+# conditional sink, which the in-memory stub only imitates. 0.7 uses core 0.5.
+ikigai-fs = "0.7.0"

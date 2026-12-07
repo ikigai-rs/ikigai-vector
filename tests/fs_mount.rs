@@ -1,0 +1,274 @@
+//! The persistence mounts over the real `ikigai-fs` (ledger #4801): the state, stored-embedding
+//! and model-digest names are bound by a host to files in a jailed root, written with its
+//! conditional, staged-and-renamed `Sink`. The test host, not the library, opens the directory.
+mod common;
+
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+
+use common::*;
+use ikigai_core::{
+    ArgSpec, Bindings, Capability, Description, EndpointSpace, Error, FnEndpoint, Grammar, Iri,
+    ReprType, Representation, UriTemplate, Verb,
+};
+use ikigai_vector::{
+    read_index_scope, write_index_scope, Vectors, MODEL_DIGEST_TEMPLATE, STATE_PREFIX,
+    STORED_EMBEDDING_PREFIX,
+};
+
+const P1: &str = "vec:1,0,0,0";
+const P2: &str = "vec:0,1,0,0";
+
+/// `urn:vector:state:index:{n}` → `state/{n}.v1` and
+/// `urn:vector:stored-embedding:index:{n}:digest:{d}:hash:{h}` → `embedding/{n}/{d}/{h}.v1`.
+struct Files;
+
+impl Grammar for Files {
+    fn match_iri(&self, iri: &Iri) -> Option<Bindings> {
+        let iri = iri.as_str();
+        let path = if let Some(n) = iri.strip_prefix(STATE_PREFIX) {
+            format!("state/{n}.v1")
+        } else {
+            let rest = iri.strip_prefix(STORED_EMBEDDING_PREFIX)?;
+            let (n, rest) = rest.split_once(":digest:")?;
+            let (d, h) = rest.split_once(":hash:")?;
+            format!("embedding/{n}/{d}/{h}.v1")
+        };
+        let mut bindings = Bindings::new();
+        bindings.insert("path", path);
+        Some(bindings)
+    }
+
+    fn pattern(&self) -> String {
+        "urn:vector:{state|stored-embedding}:index:{n}…".to_string()
+    }
+}
+
+fn root(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("ikigai-vector-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn host(root: &PathBuf) -> Host {
+    let root = root.clone();
+    Host::with_mounts(Vectors::new().with_persistence(), "flat", move |digest| {
+        let active_digest = FnEndpoint::new("model-digest", move |inv| {
+            let n = inv.bindings.get("n").unwrap();
+            if !inv.capability.allows(&read_index_scope(n))
+                && !inv.capability.allows(&write_index_scope(n))
+            {
+                return Err(Error::Denied("this caller cannot read the digest".into()));
+            }
+            Ok(Representation::new(
+                ReprType::new("text/plain"),
+                digest.lock().unwrap().as_bytes().to_vec(),
+            )
+            .depends_on(INSTALLED))
+        })
+        .with_description(
+            Description::new("model-digest")
+                .verb(Verb::Source)
+                .input(ArgSpec::new("n").class(XSD_STRING).binding())
+                .input(ArgSpec::new("model").class(XSD_STRING))
+                .input(ArgSpec::new("provider").class(XSD_STRING).optional())
+                .output("text/plain"),
+        );
+        EndpointSpace::new()
+            .bind(Files, ikigai_fs::FileEndpoint::new(root))
+            .bind(
+                UriTemplate::parse(MODEL_DIGEST_TEMPLATE).unwrap(),
+                active_digest,
+            )
+    })
+}
+
+/// The index grants and the file grants the real mount judges by path.
+fn fs_writer(n: &str) -> Capability {
+    Capability::scoped([
+        write_index_scope(n),
+        FS.to_string(),
+        "urn:cap:fs:read:state".to_string(),
+        "urn:cap:fs:read:embedding".to_string(),
+        "urn:cap:fs:write:state".to_string(),
+        "urn:cap:fs:write:embedding".to_string(),
+    ])
+}
+
+fn fs_reader(n: &str) -> Capability {
+    Capability::scoped([
+        read_index_scope(n),
+        "urn:cap:fs:read:state".to_string(),
+        "urn:cap:fs:read:embedding".to_string(),
+    ])
+}
+
+fn exists(host: &Host, n: &str, p: &str) -> String {
+    text(
+        &host
+            .issue(member(Verb::Exists, n, p), &fs_reader(n))
+            .unwrap(),
+    )
+}
+
+fn describe(host: &Host, n: &str) -> Result<String, Error> {
+    host.issue(
+        request(Verb::Source, &format!("urn:vector:index:name:{n}"), &[]),
+        &fs_reader(n),
+    )
+    .map(|r| text(&r))
+}
+
+fn files_under(dir: &PathBuf) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.clone()];
+    while let Some(d) = stack.pop() {
+        for entry in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn a_restart_over_ikigai_fs_answers_without_the_model() {
+    let dir = root("restart");
+    let first = host(&dir);
+    first.put_passage("p1", P1);
+    first.put_passage("p2", P2);
+    first.add("a", "p1", &fs_writer("a")).unwrap();
+    first.add("a", "p2", &fs_writer("a")).unwrap();
+
+    let state = std::fs::read_to_string(dir.join("state/a.v1")).unwrap();
+    assert!(state.lines().next().unwrap().contains('1'), "{state}");
+    assert!(!state.contains(P1) && !state.contains(P2));
+    for file in files_under(&dir) {
+        let body = std::fs::read_to_string(&file).unwrap();
+        assert!(!body.contains(P1) && !body.contains(P2), "{file:?}");
+    }
+
+    let restart = host(&dir);
+    assert_eq!(exists(&restart, "a", "p1"), "true");
+    assert!(restart
+        .nearest("a", "vec:1,0,0,0.1", "1", None, &fs_reader("a"))
+        .is_ok());
+    assert!(describe(&restart, "a").is_ok());
+    // The query is embedded; no stored passage is.
+    assert_eq!(
+        restart.embedded.lock().unwrap().as_slice(),
+        ["vec:1,0,0,0.1"]
+    );
+
+    restart.remove("a", "p1", &fs_writer("a")).unwrap();
+    assert_eq!(exists(&host(&dir), "a", "p1"), "false");
+    assert_eq!(exists(&host(&dir), "a", "p2"), "true");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_add_over_ikigai_fs_reuses_the_stored_entry_and_a_rebuild_replaces_it() {
+    let dir = root("reuse");
+    let first = host(&dir);
+    first.put_passage("p1", P1);
+    first.add("a", "p1", &fs_writer("a")).unwrap();
+    let entry = files_under(&dir.join("embedding"))
+        .into_iter()
+        .next()
+        .unwrap();
+    let before = std::fs::read(&entry).unwrap();
+
+    // Another index-a host over the same files: the add reuses the stored entry as it is.
+    let second = host(&dir);
+    second.put_passage("p1", P1);
+    second.remove("a", "p1", &fs_writer("a")).unwrap();
+    second.add("a", "p1", &fs_writer("a")).unwrap();
+    assert_eq!(std::fs::read(&entry).unwrap(), before);
+
+    // A rebuild after a restart keeps the member and its entry readable.
+    let third = host(&dir);
+    third.put_passage("p1", P1);
+    third.rebuild("a", &fs_writer("a")).unwrap();
+    assert_eq!(exists(&host(&dir), "a", "p1"), "true");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_truncated_state_file_over_ikigai_fs_refuses_and_names_the_rebuild() {
+    let dir = root("truncated");
+    let first = host(&dir);
+    first.put_passage("p1", P1);
+    first.add("a", "p1", &fs_writer("a")).unwrap();
+    let path = dir.join("state/a.v1");
+    let bytes = std::fs::read(&path).unwrap();
+    std::fs::write(&path, &bytes[..bytes.len() / 2]).unwrap();
+    let why = describe(&host(&dir), "a").unwrap_err().to_string();
+    assert!(why.contains("`a`") && why.contains("rebuild"), "{why}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// 5,000 passages of 768 dimensions over the real file module, with a restart, a delete and a
+/// rebuild. Prints its costs; the README quotes them.
+#[test]
+fn five_thousand_768_dimensional_members_over_ikigai_fs() {
+    let count: usize = std::env::var("VECTOR_FS_MEMBERS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5000);
+    let dir = root("thousands");
+    let first = host(&dir);
+    let declaration = declaration("flat", Some(5)).replace("dimensions 4", "dimensions 768");
+    first.declare("a", &declaration);
+    let started = Instant::now();
+    for i in 0..count {
+        let id = format!("p{i:04}");
+        first.put_passage(&id, &format!("vec768:{i}"));
+        first.add("a", &id, &fs_writer("a")).unwrap();
+    }
+    let adds = started.elapsed();
+    let state = std::fs::metadata(dir.join("state/a.v1")).unwrap().len();
+    let stored: u64 = files_under(&dir)
+        .iter()
+        .map(|f| std::fs::metadata(f).unwrap().len())
+        .sum();
+
+    let restart = host(&dir);
+    restart.declare("a", &declaration);
+    let started = Instant::now();
+    restart
+        .nearest("a", "vec768:0", "1", None, &fs_reader("a"))
+        .unwrap();
+    let first_nearest = started.elapsed();
+    // The query's text is a stored passage's, so its stored vector answers: no model call.
+    assert_eq!(restart.embeds.load(Ordering::SeqCst), 0);
+
+    restart.remove("a", "p0000", &fs_writer("a")).unwrap();
+    let after_delete = host(&dir);
+    after_delete.declare("a", &declaration);
+    assert_eq!(exists(&after_delete, "a", "p0000"), "false");
+    assert_eq!(exists(&after_delete, "a", "p0001"), "true");
+
+    for i in 1..count {
+        after_delete.put_passage(&format!("p{i:04}"), &format!("vec768:{i}"));
+    }
+    let started = Instant::now();
+    after_delete.rebuild("a", &fs_writer("a")).unwrap();
+    let rebuild = started.elapsed();
+    let again = host(&dir);
+    again.declare("a", &declaration);
+    assert_eq!(exists(&again, "a", "p0001"), "true");
+    assert_eq!(exists(&again, "a", "p0000"), "false");
+
+    eprintln!(
+        "{count} members over ikigai-fs: adds {adds:?}; member list {state} bytes; \
+         all files {stored} bytes; first nearest after restart {first_nearest:?}; \
+         rebuild {rebuild:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
