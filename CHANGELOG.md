@@ -2,7 +2,8 @@
 
 ## 0.1.2
 
-- Flat indexes restore member lists and individually keyed embeddings through the
+- `Vectors::with_persistence()` opts in to persistence; it is off by default. With the opt-in,
+  flat indexes restore member lists and individually keyed embeddings through the
   `STATE_TEMPLATE`, `STORED_EMBEDDING_TEMPLATE` and `MODEL_DIGEST_TEMPLATE` kernel mounts.
   Files use format version 1. No earlier release wrote persisted state, so there is no older
   format to migrate.

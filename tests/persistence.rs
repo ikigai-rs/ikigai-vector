@@ -39,6 +39,11 @@ impl Mount {
     }
 
     fn host_with(&self, vectors: Vectors, backend: &str) -> Host {
+        self.bind(vectors.with_persistence(), backend)
+    }
+
+    /// The mounts bound, with no opt-in from the module.
+    fn bind(&self, vectors: Vectors, backend: &str) -> Host {
         let mount = self.clone();
         let embedding_mount = self.clone();
         Host::with_mounts(vectors, backend, move |digest| {
@@ -396,14 +401,33 @@ fn indexes_never_read_each_others_state_and_writes_refuse_before_embedding() {
 }
 
 #[test]
-fn no_mount_leaves_indexes_volatile() {
-    let host = Host::new();
+fn no_mount_leaves_indexes_volatile_even_when_persistence_is_enabled() {
+    for vectors in [Vectors::new(), Vectors::new().with_persistence()] {
+        let host = Host::with(vectors, "flat");
+        host.put_passage("p1", P1);
+        host.add("a", "p1", &writer("a")).unwrap();
+        assert!(describe(&host, "a")
+            .unwrap()
+            .ends_with("\nthe index is not persisted\n"));
+        assert_eq!(exists(&Host::new(), "a", "p1").unwrap(), "false");
+    }
+}
+
+#[test]
+fn bound_mounts_without_the_opt_in_leave_indexes_volatile() {
+    let mount = Mount::default();
+    let host = mount.bind(Vectors::new(), "flat");
     host.put_passage("p1", P1);
     host.add("a", "p1", &writer("a")).unwrap();
     assert!(describe(&host, "a")
         .unwrap()
         .ends_with("\nthe index is not persisted\n"));
-    assert_eq!(exists(&Host::new(), "a", "p1").unwrap(), "false");
+    assert!(mount.files.lock().unwrap().is_empty());
+    assert!(mount.embeddings.lock().unwrap().is_empty());
+    assert_eq!(
+        exists(&mount.bind(Vectors::new(), "flat"), "a", "p1").unwrap(),
+        "false"
+    );
 }
 
 #[test]

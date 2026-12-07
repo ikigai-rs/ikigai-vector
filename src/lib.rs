@@ -188,7 +188,8 @@ pub(crate) const XSD_ANY_URI: &str = "http://www.w3.org/2001/XMLSchema#anyURI";
 /// from one `Vectors` serves the same indexes.
 ///
 /// An index is a **cache**, never a source of truth (design, section 1): it lives in this
-/// process unless the host binds the persistence mounts for the built-in flat backend.
+/// process by default. A host may opt in to restoring flat indexes from kernel mounts with
+/// [`Vectors::with_persistence`]; the opt-in takes effect only where the state mount is bound.
 ///
 /// ```
 /// use std::sync::Arc;
@@ -232,7 +233,7 @@ impl Vectors {
             inner: Arc::new(Inner {
                 backends: BTreeMap::from([(FLAT.to_string(), Flat::factory())]),
                 indexes: Mutex::new(BTreeMap::new()),
-                snapshots: Some(Mutex::default()),
+                snapshots: None,
                 built_in_flat: true,
             }),
         }
@@ -254,6 +255,21 @@ impl Vectors {
                     .filter(|_| kind != FLAT)
                     .map(|_| Mutex::default()),
                 built_in_flat: self.inner.built_in_flat && kind != FLAT,
+            }),
+        }
+    }
+
+    /// Use the host's state, stored-embedding and model digest mounts for indexes using the
+    /// built-in flat backend. Off by default. Configure this before building a space: like
+    /// [`Self::with_backend`], it replaces the shared state. With no state mount bound, an index
+    /// stays in memory even after this call.
+    pub fn with_persistence(self) -> Vectors {
+        Vectors {
+            inner: Arc::new(Inner {
+                backends: self.inner.backends.clone(),
+                indexes: Mutex::default(),
+                snapshots: self.inner.built_in_flat.then(Mutex::default),
+                built_in_flat: self.inner.built_in_flat,
             }),
         }
     }

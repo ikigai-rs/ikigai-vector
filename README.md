@@ -100,9 +100,10 @@ readable set of graphs), never one index filtered afterward (design, section 4).
 
 ## Mounting persisted state
 
-Bind the three persistence mounts beside the declaration, passage and embedding endpoints.
-A bound state mount activates persistence for the built-in flat backend; without it the index
-remains in memory. Other backends remain in memory.
+Persistence is off by default. Use `Vectors::new().with_persistence()` before calling `space()`,
+and bind the three persistence mounts beside the declaration, passage and embedding endpoints.
+With the opt-in and a bound state mount, the built-in flat backend persists; without either, the
+index remains in memory. Other backends remain in memory.
 
 - `STATE_TEMPLATE` (`urn:vector:state:index:{n}`) holds the member list and model settings
   for index `n`. Its `source` returns `text/plain` and returns `NotFound` only if the file does
