@@ -136,7 +136,7 @@ kernels of external changes or serve reads uncacheably. The module bounds the ac
 makes a best-effort attempt to collect the entries it stops using. The stored-embedding mount
 must answer Delete. Over `ikigai-fs`, the writer needs `urn:cap:fs:delete:` on the embedding
 directory. An interrupted write or failed collection can
-leave an unreferenced entry behind. A committed write reports how many entries it could not remove.
+leave an unreferenced entry behind. A committed write reports the total number of entries still waiting for removal in that instance and index, including retries from earlier writes.
 Normal reads ignore unreferenced entries. An add of the same text may reuse one if valid, or
 replace it if unreadable. A rebuild also replaces an unreadable entry that its new list needs.
 Unreferenced entries do not count toward the active index's size limit.
@@ -149,7 +149,8 @@ publish a different list any time from that read through the last Delete in the 
 Collection can also race a writer that reuses an entry before publishing its list. The mount
 does not coordinate those operations atomically. The next successful write to the same index
 in the same `Vectors` instance retries unsuccessful removals against a fresh list. Those retry
-names are held in memory, not on the mount.
+names are held in memory, not on the mount, and a restart forgets them. At most 32 names per
+index and instance are retained; excess failed candidates are left on the mount without a retry.
 
 Each file starts with its format version on the first line, a SHA-256 checksum on the second,
 and a JSON body. The version 1 member list records names, text hashes, model settings and digest;

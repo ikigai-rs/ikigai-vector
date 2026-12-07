@@ -1703,3 +1703,27 @@ fn collection_counts_member_list_reads_on_cached_and_uncached_mounts() {
         assert_eq!(mount.embeddings.lock().unwrap().len(), 3);
     }
 }
+
+#[test]
+fn collection_retries_are_bounded_and_notice_counts_all_waiting() {
+    let mount = Mount::default();
+    let host = mount.host();
+    host.put_passage("p1", P1);
+    host.add("a", "p1", &writer("a")).unwrap();
+    mount.fail_delete.store(true, Ordering::SeqCst);
+    for i in 1..=40 {
+        host.put_passage("p1", &format!("vec:1,{i},0,0"));
+        let answer = host.add("a", "p1", &writer("a")).unwrap();
+        let count = i.min(32);
+        let noun = if count == 1 { "entry" } else { "entries" };
+        assert!(
+            answer.ends_with(&format!("{count} stored {noun} could not be removed\n")),
+            "{answer}"
+        );
+    }
+    mount.fail_delete.store(false, Ordering::SeqCst);
+    host.put_passage("p1", "vec:0,0,0,1");
+    let answer = host.add("a", "p1", &writer("a")).unwrap();
+    assert!(!answer.contains("could not be removed"), "{answer}");
+    assert_eq!(mount.embeddings.lock().unwrap().len(), 9);
+}

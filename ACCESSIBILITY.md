@@ -60,7 +60,7 @@ Every sentence below is pinned by its words in `tests/faces.rs` (refusals by aut
   (`tests/backend.rs` and `tests/faces.rs` check it).
 - **Persistence status** is stated in words on the plain text description and as a boolean
   `vector:persisted` statement on the Turtle face. A committed write adds a plain line saying
-  how many stored entries it could not remove, with the singular or plural count.
+  how many stored entries remain queued for removal in that instance and index, including earlier failed removals, with the singular or plural count. The queue holds at most 32 names per index; excess names are left on the mount.
 - **Persistence refusals** name the index. Unreadable state says to rebuild. A recognized
   unsupported format names the stored file kind, its version and the supported version.
   Oversized state says the byte limit and how to replace it. An unavailable digest names its

@@ -585,6 +585,9 @@ pub(crate) async fn hydrate_or_missing(
 /// The stored entries a member list names: (model digest, text hash).
 type EntryNames = BTreeSet<(String, String)>;
 
+// Per index and instance; excess unreferenced entries are left on the mount.
+const MAX_COLLECTION_RETRIES: usize = 32;
+
 fn entries(snapshot: Option<&Snapshot>) -> EntryNames {
     snapshot
         .and_then(|s| s.digest.as_ref().map(|d| (d, &s.members)))
@@ -851,7 +854,10 @@ pub(crate) async fn save(
                         .cloned(),
                 );
             }
-            let failed = collect(inv, n, candidates, entries(snapshot.as_deref())).await;
+            let mut failed = collect(inv, n, candidates, entries(snapshot.as_deref())).await;
+            while failed.len() > MAX_COLLECTION_RETRIES {
+                failed.pop_last();
+            }
             let failed_count = failed.len();
             if let Some(cache) = cache {
                 if !failed.is_empty() {
