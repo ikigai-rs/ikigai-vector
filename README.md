@@ -113,8 +113,11 @@ index remains in memory. Other backends remain in memory.
 - `STORED_EMBEDDING_TEMPLATE` (`urn:vector:stored-embedding:index:{n}:digest:{d}:hash:{h}`)
   holds one embedding. `d` is the lowercase hexadecimal encoding of the UTF-8 bytes of the model
   digest, and `h` is the lowercase SHA-256 of passage text. `source` returns `text/plain`;
-  `sink` supports the same atomic conditional writes. The module creates an entry before
-  publishing the member list. An interrupted write can leave an unreferenced entry. Rebuild can
+  `sink` supports the same atomic conditional writes, and `delete` removes the entry. The module
+  creates an entry before publishing the member list, and after publishing deletes the entries
+  the previous list named and the new one does not (a member `delete`, a changed passage, a
+  rebuild). A reader that finds a listed entry missing re-reads the member list once, since a
+  writer may have collected it after the reader's read; still missing, it refuses. Rebuild can
   replace an entry conditionally. When an add or refresh encounters an existing valid entry for
   the same digest and text hash, the stored vector wins. The model digest is limited to 127 bytes
   so its hexadecimal name fits within a 255-byte file-name component.
@@ -126,19 +129,18 @@ All three mounts run under the caller's capability. State and embedding `sink` r
 index write grant; their `source` and digest `source` require either that grant or the exact index
 read grant. The host must not expose persisted vectors to a caller lacking the corresponding
 index grant. State and embedding files must be read without stale caches across kernels; notify
-kernels of external changes or serve reads uncacheably. The host must enforce a 128 MiB per-index
-storage quota, including unreferenced entries left by interrupted writes and old rebuilds, and
-return `OverBudget` for a write past that quota. Remove unreferenced entries only after readers
-of the old member list have finished.
+kernels of external changes or serve reads uncacheably. The host keeps no quota and runs no
+collector for this module: the module bounds what it stores and removes what it stops using.
+Over `ikigai-fs`, the writer needs `urn:cap:fs:delete:` on the embedding directory for that
+removal; without it, or after an interrupted write, an unreferenced entry is left behind. It is
+never read, and it is not counted in the bound.
 
 Each file starts with its format version on the first line, a SHA-256 checksum on the second,
 and a JSON body. The version 1 member list records names, text hashes, model settings and digest;
 each version 1 embedding records its index, digest, text hash and normalized vector. Neither
 contains passage or query text. The module bounds the active index to 64 MiB (67,108,864 bytes)
 using a conservative per-embedding reservation and refuses additions past that bound. The member
-list itself is limited to 8 MiB, so a file mount can reread it for a conditional write. The host's
-128 MiB storage quota also covers unreferenced files, which are outside the active index; the
-additional space permits replacing a full active index during a rebuild.
+list itself is limited to 8 MiB, so a file mount can reread it for a conditional write. 
 
 In the in-memory mount test with 5,000 distinct 768-dimensional passages (debug build, rustc
 1.100.1), the 5,000th add wrote 484,849 bytes and took 35.6 ms; the first nearest after a restart

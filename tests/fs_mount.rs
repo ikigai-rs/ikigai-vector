@@ -3,7 +3,7 @@
 //! conditional, staged-and-renamed `Sink`. The test host, not the library, opens the directory.
 mod common;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -52,8 +52,8 @@ fn root(name: &str) -> PathBuf {
     dir
 }
 
-fn host(root: &PathBuf) -> Host {
-    let root = root.clone();
+fn host(root: &Path) -> Host {
+    let root = root.to_path_buf();
     Host::with_mounts(Vectors::new().with_persistence(), "flat", move |digest| {
         let active_digest = FnEndpoint::new("model-digest", move |inv| {
             let n = inv.bindings.get("n").unwrap();
@@ -94,6 +94,7 @@ fn fs_writer(n: &str) -> Capability {
         "urn:cap:fs:read:embedding".to_string(),
         "urn:cap:fs:write:state".to_string(),
         "urn:cap:fs:write:embedding".to_string(),
+        "urn:cap:fs:delete:embedding".to_string(),
     ])
 }
 
@@ -121,9 +122,9 @@ fn describe(host: &Host, n: &str) -> Result<String, Error> {
     .map(|r| text(&r))
 }
 
-fn files_under(dir: &PathBuf) -> Vec<PathBuf> {
+fn files_under(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    let mut stack = vec![dir.clone()];
+    let mut stack = vec![dir.to_path_buf()];
     while let Some(d) = stack.pop() {
         for entry in std::fs::read_dir(&d).into_iter().flatten().flatten() {
             let path = entry.path();
@@ -166,8 +167,11 @@ fn a_restart_over_ikigai_fs_answers_without_the_model() {
         ["vec:1,0,0,0.1"]
     );
 
+    assert_eq!(files_under(&dir.join("embedding")).len(), 2);
     restart.remove("a", "p1", &fs_writer("a")).unwrap();
     assert_eq!(exists(&host(&dir), "a", "p1"), "false");
+    // The module removed the entry it stopped using.
+    assert_eq!(files_under(&dir.join("embedding")).len(), 1);
     assert_eq!(exists(&host(&dir), "a", "p2"), "true");
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -346,12 +346,23 @@ impl Inner {
         {
             return Ok(None);
         }
-        let stored = self.stored(inv, n).await?;
-        let snapshot = stored.snapshot(n)?.cloned();
-        if let Some(snapshot) = snapshot {
+        // A listed entry that is gone may have been collected by a writer that published a
+        // newer member list after this one was read: re-read the list once, then refuse.
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            let stored = self.stored(inv, n).await?;
+            let Some(snapshot) = stored.snapshot(n)?.cloned() else {
+                return Ok(None);
+            };
             snapshot.check_digest(inv).await?;
             let mut hydrated = (*snapshot).clone();
-            persistence::hydrate(inv, &mut hydrated).await?;
+            if !persistence::hydrate_or_missing(inv, &mut hydrated).await? {
+                if attempts < 2 {
+                    continue;
+                }
+                return Err(persistence::unreadable(n));
+            }
             let hydrated = Arc::new(hydrated);
             if let Some(cache) = &self.snapshots {
                 let mut cache = cache.lock().expect("snapshot cache lock");
@@ -363,7 +374,6 @@ impl Inner {
             }
             return Ok(Some(hydrated));
         }
-        Ok(None)
     }
 
     pub(crate) fn factory(&self, kind: &str) -> Result<&BackendFactory> {

@@ -51,7 +51,7 @@ impl Stored {
     }
 }
 
-fn unreadable(n: &str) -> Error {
+pub(crate) fn unreadable(n: &str) -> Error {
     Error::Endpoint(format!(
         "the stored state of index `{n}` cannot be read; {} to repair it",
         rebuild_hint(n)
@@ -373,19 +373,34 @@ fn read_embedding(
 
 /// Load embeddings only after the caller has checked the current model digest.
 pub(crate) async fn hydrate(inv: &Invocation<'_>, snapshot: &mut Snapshot) -> Result<()> {
+    if hydrate_or_missing(inv, snapshot).await? {
+        Ok(())
+    } else {
+        Err(unreadable(&snapshot.index))
+    }
+}
+
+/// [`hydrate`], answering `false` when a listed entry is not found: a writer may have published
+/// a newer member list and collected that entry since this one was read, so the caller re-reads
+/// the member list once before calling it unreadable.
+pub(crate) async fn hydrate_or_missing(
+    inv: &Invocation<'_>,
+    snapshot: &mut Snapshot,
+) -> Result<bool> {
     let Some(digest) = snapshot.digest.as_deref() else {
-        return Ok(());
+        return Ok(true);
     };
     for hash in snapshot.members.values().collect::<BTreeSet<_>>() {
         if snapshot.embeddings.contains_key(hash) {
             continue;
         }
         let target = embedding_target(&snapshot.index, digest, hash)?;
-        let repr = inv.source(&target).await.map_err(|e| match e {
-            Error::Denied(_) | Error::DepthExceeded { .. } => e,
-            Error::NotFound(_) => unreadable(&snapshot.index),
-            _ => unavailable(&snapshot.index),
-        })?;
+        let repr = match inv.source(&target).await {
+            Ok(repr) => repr,
+            Err(Error::NotFound(_)) => return Ok(false),
+            Err(e @ (Error::Denied(_) | Error::DepthExceeded { .. })) => return Err(e),
+            Err(_) => return Err(unavailable(&snapshot.index)),
+        };
         let vector = read_embedding(
             &snapshot.index,
             digest,
@@ -396,7 +411,37 @@ pub(crate) async fn hydrate(inv: &Invocation<'_>, snapshot: &mut Snapshot) -> Re
         .ok_or_else(|| unreadable(&snapshot.index))?;
         snapshot.embeddings.insert(hash.clone(), Arc::new(vector));
     }
-    Ok(())
+    Ok(true)
+}
+
+/// The stored entries a member list names: (model digest, text hash).
+fn entries(snapshot: Option<&Snapshot>) -> BTreeSet<(String, String)> {
+    snapshot
+        .and_then(|s| s.digest.as_ref().map(|d| (d, &s.members)))
+        .map(|(digest, members)| {
+            members
+                .values()
+                .map(|hash| (digest.clone(), hash.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// After a member list is published, delete the entries the previous one named and this one
+/// does not. A reader still holding the previous list re-reads it once when an entry it names
+/// is gone. A delete that fails leaves an unreferenced entry, which is harmless: it is never
+/// read, and the next rebuild or removal that publishes a list collects nothing else, so the
+/// failure is not reported as the write's.
+async fn collect(inv: &Invocation<'_>, n: &str, before: &Stored, after: Option<&Snapshot>) {
+    let Stored::File(_, State::Ready(old)) = before else {
+        return;
+    };
+    let kept = entries(after);
+    for (digest, hash) in entries(Some(old)).difference(&kept) {
+        if let Ok(target) = embedding_target(n, digest, hash) {
+            let _ = inv.issue(Request::new(Verb::Delete, target)).await;
+        }
+    }
 }
 
 async fn save_embeddings(
@@ -546,6 +591,7 @@ pub(crate) async fn save(
             .content_id();
     match inv.issue(request).await {
         Ok(_) => {
+            collect(inv, n, stored, snapshot.as_deref()).await;
             if let (Some(cache), Some(snapshot)) = (cache, snapshot) {
                 let mut snapshot = snapshot.clone();
                 snapshot.dirty.clear();

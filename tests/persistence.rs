@@ -27,6 +27,8 @@ struct Mount {
     fail_read: Arc<AtomicBool>,
     over_budget: Arc<AtomicBool>,
     written: Arc<AtomicUsize>,
+    /// Served once, in place of the member list: a reader that read before a writer published.
+    stale_once: Arc<Mutex<Option<Representation>>>,
 }
 
 fn file(bytes: Vec<u8>) -> Representation {
@@ -63,6 +65,9 @@ impl Mount {
                         return Err(Error::Endpoint("mount read failed".into()));
                     }
                     mount.reads.lock().unwrap().push(n.to_string());
+                    if let Some(stale) = mount.stale_once.lock().unwrap().take() {
+                        return Ok(stale);
+                    }
                     return files
                         .get(n)
                         .cloned()
@@ -122,6 +127,12 @@ impl Mount {
                 if inv.request.verb == Verb::Source {
                     return entries.get(&key).cloned().ok_or(Error::NotFound(key));
                 }
+                if inv.request.verb == Verb::Delete {
+                    return entries
+                        .remove(&key)
+                        .map(|_| file(Vec::new()))
+                        .ok_or(Error::NotFound(key));
+                }
                 if embedding_mount.fail_before_publish.load(Ordering::SeqCst) {
                     return Err(Error::Endpoint("staging did not finish".into()));
                 }
@@ -143,6 +154,7 @@ impl Mount {
                 Description::new("stored-embedding")
                     .verb(Verb::Source)
                     .verb(Verb::Sink)
+                    .verb(Verb::Delete)
                     .input(ArgSpec::new("n").class(XSD_STRING).binding())
                     .input(ArgSpec::new("d").class(XSD_STRING).binding())
                     .input(ArgSpec::new("h").class(XSD_STRING).binding())
@@ -759,4 +771,77 @@ fn adding_a_duplicate_text_reuses_a_valid_stored_embedding() {
     restart.put_passage("p2", P1);
     restart.add("a", "p2", &writer("a")).unwrap();
     assert_eq!(exists(&mount.host(), "a", "p2").unwrap(), "true");
+}
+
+#[test]
+fn a_member_delete_removes_the_entry_the_index_stops_using() {
+    let mount = Mount::default();
+    let host = mount.host();
+    host.put_passage("p1", P1);
+    host.put_passage("p2", P2);
+    host.add("a", "p1", &writer("a")).unwrap();
+    host.add("a", "p2", &writer("a")).unwrap();
+    assert_eq!(mount.embeddings.lock().unwrap().len(), 2);
+    host.remove("a", "p1", &writer("a")).unwrap();
+    assert_eq!(mount.embeddings.lock().unwrap().len(), 1);
+    assert_eq!(exists(&mount.host(), "a", "p2").unwrap(), "true");
+}
+
+#[test]
+fn a_rebuild_under_another_digest_removes_the_old_entries() {
+    let mount = Mount::default();
+    let host = mount.host();
+    host.put_passage("p1", P1);
+    host.add("a", "p1", &writer("a")).unwrap();
+    host.set_digest(OTHER_DIGEST);
+    host.rebuild("a", &writer("a")).unwrap();
+    let keys: Vec<String> = mount.embeddings.lock().unwrap().keys().cloned().collect();
+    assert_eq!(keys.len(), 1, "{keys:?}");
+    let other = OTHER_DIGEST
+        .bytes()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    assert!(keys[0].contains(&other), "{keys:?}");
+}
+
+#[test]
+fn a_reader_rereads_the_member_list_once_when_a_listed_entry_was_collected() {
+    let mount = Mount::default();
+    let host = mount.host();
+    host.put_passage("p1", P1);
+    host.put_passage("p2", P2);
+    host.add("a", "p1", &writer("a")).unwrap();
+    let p1_entry = mount
+        .embeddings
+        .lock()
+        .unwrap()
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    host.add("a", "p2", &writer("a")).unwrap();
+    let before = mount.files.lock().unwrap()["a"].clone();
+    host.remove("a", "p1", &writer("a")).unwrap();
+    // Collected by the removal; removed here too, so the test does not depend on that.
+    mount.embeddings.lock().unwrap().remove(&p1_entry);
+    // A reader that read the list naming p1 before the removal published.
+    // Not cacheable: the writer's sink cut the kernel's copy, so the re-read reaches the mount.
+    *mount.stale_once.lock().unwrap() = Some(Representation::new(
+        ReprType::new("text/plain"),
+        before.bytes.to_vec(),
+    ));
+    let restart = mount.host();
+    assert_eq!(exists(&restart, "a", "p2").unwrap(), "true");
+    assert_eq!(restart.embeds.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_listed_entry_still_missing_after_one_reread_refuses() {
+    let mount = Mount::default();
+    let host = mount.host();
+    host.put_passage("p1", P1);
+    host.add("a", "p1", &writer("a")).unwrap();
+    mount.embeddings.lock().unwrap().clear();
+    let why = describe(&mount.host(), "a").unwrap_err().to_string();
+    assert!(why.contains("`a`") && why.contains("rebuild"), "{why}");
 }
