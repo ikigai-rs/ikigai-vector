@@ -599,28 +599,42 @@ fn entries(snapshot: Option<&Snapshot>) -> EntryNames {
 
 /// Share one fresh member-list observation across the batch. Never delete any entry
 /// named by that observation. A publisher can still race this batch after the read.
-async fn collect(inv: &Invocation<'_>, n: &str, candidates: EntryNames) -> EntryNames {
+async fn collect(
+    inv: &Invocation<'_>,
+    n: &str,
+    candidates: EntryNames,
+    published: EntryNames,
+) -> EntryNames {
     if candidates.is_empty() {
         return candidates;
     }
-    let named = async {
-        let list = iri(&format!("{STATE_PREFIX}{n}")).ok()?;
-        let current = inv
-            .with_memory_limit(MAX_MEMBER_LIST_BYTES as u64)
-            .with_retries(0)
-            .source(&list)
-            .await
-            .ok()?;
-        if current.bytes.len() > MAX_MEMBER_LIST_BYTES {
-            return None;
+    // A restart may have spent the run budget hydrating entries. The successfully
+    // published list is already available without another charged read.
+    let use_published = inv
+        .memory_budget()
+        .is_some_and(|budget| budget.remaining() < MAX_MEMBER_LIST_BYTES as u64);
+    let named = if use_published {
+        Some(published)
+    } else {
+        async {
+            let list = iri(&format!("{STATE_PREFIX}{n}")).ok()?;
+            let current = inv
+                .with_memory_limit(MAX_MEMBER_LIST_BYTES as u64)
+                .with_retries(0)
+                .source(&list)
+                .await
+                .ok()?;
+            if current.bytes.len() > MAX_MEMBER_LIST_BYTES {
+                return None;
+            }
+            match decode(n, &current.bytes)? {
+                State::Ready(snapshot) => Some(entries(Some(&snapshot))),
+                State::Retired => Some(EntryNames::new()),
+                _ => None,
+            }
         }
-        match decode(n, &current.bytes)? {
-            State::Ready(snapshot) => Some(entries(Some(&snapshot))),
-            State::Retired => Some(EntryNames::new()),
-            _ => None,
-        }
-    }
-    .await;
+        .await
+    };
     let Some(named) = named else {
         return candidates;
     };
@@ -837,7 +851,7 @@ pub(crate) async fn save(
                         .cloned(),
                 );
             }
-            let failed = collect(inv, n, candidates).await;
+            let failed = collect(inv, n, candidates, entries(snapshot.as_deref())).await;
             let failed_count = failed.len();
             if let Some(cache) = cache {
                 if !failed.is_empty() {

@@ -450,3 +450,72 @@ fn collection_leaves_no_old_entries_after_a_thousand_member_digest_change_and_de
 fn digest_hex(digest: &str) -> String {
     digest.bytes().map(|byte| format!("{byte:02x}")).collect()
 }
+
+#[test]
+#[ignore = "large real-filesystem budget regression"]
+fn refresh_at_384_dimension_limit_after_restart_collects_old_entry() {
+    refresh_with_charged_mount(9207, None);
+}
+
+#[test]
+fn refresh_after_restart_with_a_tight_run_budget_collects_old_entry() {
+    refresh_with_charged_mount(100, Some(730_000));
+}
+
+fn refresh_with_charged_mount(count: usize, budget: Option<u64>) {
+    use serde_json::json;
+    use std::collections::BTreeMap;
+    let dir = root("refresh-limit");
+    let digest = digest_hex(DIGEST);
+    let entry_dir = dir.join("embedding/a").join(&digest);
+    std::fs::create_dir_all(&entry_dir).unwrap();
+    std::fs::create_dir_all(dir.join("state")).unwrap();
+    let mut members = BTreeMap::new();
+    let mut vector = vec![0; 384];
+    vector[0] = 1;
+    for i in 0..count {
+        let hash = format!("{i:064x}");
+        let mut body = serde_json::to_vec(
+            &json!({"index":"a", "digest":DIGEST, "hash":hash, "vector":vector}),
+        )
+        .unwrap();
+        body.resize(7168 - "ikigai-vector-embedding 1".len() - 66, b' ');
+        std::fs::write(
+            entry_dir.join(format!("{hash}.v1")),
+            versioned_body("ikigai-vector-embedding 1", &body),
+        )
+        .unwrap();
+        members.insert(passage(&format!("p{i:04}")), hash);
+    }
+    let state = versioned_json(
+        "ikigai-vector-state 1",
+        &json!({"index":"a", "model":"m", "provider":null, "dimensions":384, "max_k":5, "digest":DIGEST, "members":members}),
+    );
+    eprintln!(
+        "{count} entries: {} stored bytes, {} list bytes",
+        state.len() + count * 7168,
+        state.len()
+    );
+    std::fs::write(dir.join("state/a.v1"), state).unwrap();
+    let restart = host(&dir);
+    restart.declare(
+        "a",
+        &declaration("flat", Some(5)).replace("dimensions 4", "dimensions 384"),
+    );
+    restart.put_passage("p0000", &format!("vec:1,{}", vec!["0"; 383].join(",")));
+    let answer = if let Some(budget) = budget {
+        text(
+            &futures::executor::block_on(restart.kernel.issue_with_context(
+                member(Verb::Sink, "a", "p0000"),
+                &fs_writer("a"),
+                ikigai_core::IssueContext::new().with_memory_limit(budget),
+            ))
+            .unwrap(),
+        )
+    } else {
+        restart.add("a", "p0000", &fs_writer("a")).unwrap()
+    };
+    assert!(!answer.contains("could not be removed"), "{answer}");
+    assert!(!entry_dir.join(format!("{:064x}.v1", 0)).exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
