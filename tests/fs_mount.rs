@@ -218,14 +218,28 @@ fn a_truncated_state_file_over_ikigai_fs_refuses_and_names_the_rebuild() {
 }
 
 /// 5,000 passages of 768 dimensions over the real file module, with a restart, a delete and a
-/// rebuild. Prints its costs; the README quotes them.
+/// rebuild. Ignored by default: every add rewrites and syncs the member list, and a debug build
+/// on macOS added about 1,000 members in six and a half minutes, too long for CI. Run it with
+/// `cargo test --test fs_mount -- --ignored --nocapture`.
 #[test]
+#[ignore = "about half an hour or more over a real file system; run with --ignored"]
 fn five_thousand_768_dimensional_members_over_ikigai_fs() {
-    let count: usize = std::env::var("VECTOR_FS_MEMBERS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(5000);
-    let dir = root("thousands");
+    many_768_dimensional_members_over_ikigai_fs(
+        std::env::var("VECTOR_FS_MEMBERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(5000),
+    );
+}
+
+/// The same run with 200 members, which CI runs.
+#[test]
+fn two_hundred_768_dimensional_members_over_ikigai_fs() {
+    many_768_dimensional_members_over_ikigai_fs(200);
+}
+
+fn many_768_dimensional_members_over_ikigai_fs(count: usize) {
+    let dir = root(&format!("members-{count}"));
     let first = host(&dir);
     let declaration = declaration("flat", Some(5)).replace("dimensions 4", "dimensions 768");
     first.declare("a", &declaration);

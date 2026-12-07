@@ -163,9 +163,9 @@ system nor network latency; run `cargo test --test persistence
 thousands_of_768_dimensional_members_survive_restart -- --nocapture` to measure the test host.
 Over the real `ikigai-fs` (`tests/fs_mount.rs`), every add rewrites the member list and syncs
 it, so adding is far slower: on a macOS laptop the debug build added about 1,000 of the 5,000
-members in the first five minutes. The full figures over a real file system are not yet
-recorded here; run `cargo test --test fs_mount five_thousand -- --nocapture` (set
-`VECTOR_FS_MEMBERS` for a smaller run) to measure a host.
+members in the first six and a half minutes. The full figures over a real file system are not
+yet recorded here. CI runs the same test with 200 members; run `cargo test --test fs_mount --
+--ignored --nocapture` (set `VECTOR_FS_MEMBERS` for another count) to measure a host.
 
 An unreadable file refuses reads, never silently becomes an empty index. Rebuilding with an intact
 member list keeps the members and replaces their vectors, including corrupt embedding files.
