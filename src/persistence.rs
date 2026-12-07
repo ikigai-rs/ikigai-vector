@@ -91,6 +91,10 @@ pub(crate) struct Snapshot {
     embeddings: BTreeMap<String, Arc<Vec<f32>>>,
     #[serde(skip)]
     dirty: BTreeSet<String>,
+    /// The stored size of each entry read or written, by text hash: the room check counts these
+    /// bytes, and reserves [`Snapshot::reservation`] only for an entry not yet read or written.
+    #[serde(skip)]
+    sizes: BTreeMap<String, usize>,
     #[serde(skip)]
     flat: Arc<OnceLock<IndexState>>,
 }
@@ -107,6 +111,7 @@ impl Snapshot {
             members: BTreeMap::new(),
             embeddings: BTreeMap::new(),
             dirty: BTreeSet::new(),
+            sizes: BTreeMap::new(),
             flat: Arc::default(),
         }
     }
@@ -123,7 +128,14 @@ impl Snapshot {
         }
     }
 
-    /// Reserve a conservative upper bound for each referenced embedding and its member list.
+    /// The most bytes one stored entry of this index may take: what is reserved for an entry
+    /// whose size is not known yet, and what a write past it is refused at.
+    pub(crate) fn reservation(&self) -> usize {
+        self.dimensions.saturating_mul(16).saturating_add(1024)
+    }
+
+    /// Count the stored bytes of each referenced entry (the reservation where not yet known) and
+    /// of the member list, against [`MAX_STATE_BYTES`].
     pub(crate) fn check_room(&self, extra_member: Option<&str>) -> Result<()> {
         let can_replace_unique = extra_member
             .and_then(|name| self.members.get(name))
@@ -141,9 +153,16 @@ impl Snapshot {
         if members_bytes.saturating_add(4096) > MAX_MEMBER_LIST_BYTES {
             return Err(member_list_too_large(&self.index));
         }
-        let per_embedding = self.dimensions.saturating_mul(16).saturating_add(1024);
-        if distinct
-            .saturating_mul(per_embedding)
+        let reservation = self.reservation();
+        let hashes = self.members.values().collect::<BTreeSet<_>>();
+        let known: usize = hashes
+            .iter()
+            .map(|hash| self.sizes.get(*hash).copied().unwrap_or(reservation))
+            .sum();
+        // The extra member's entry is not written yet: reserve for it.
+        let extra = distinct.saturating_sub(hashes.len());
+        if known
+            .saturating_add(extra.saturating_mul(reservation))
             .saturating_add(members_bytes)
             > MAX_STATE_BYTES
         {
@@ -188,6 +207,7 @@ impl Snapshot {
         if !self.members.values().any(|h| h == hash) {
             self.embeddings.remove(hash);
             self.dirty.remove(hash);
+            self.sizes.remove(hash);
         }
     }
 
@@ -409,6 +429,7 @@ pub(crate) async fn hydrate_or_missing(
             &repr.bytes,
         )
         .ok_or_else(|| unreadable(&snapshot.index))?;
+        snapshot.sizes.insert(hash.clone(), repr.bytes.len());
         snapshot.embeddings.insert(hash.clone(), Arc::new(vector));
     }
     Ok(true)
@@ -458,9 +479,10 @@ async fn save_embeddings(
             .get(&hash)
             .ok_or_else(|| unreadable(&snapshot.index))?;
         let bytes = embedding_bytes(&snapshot.index, digest, &hash, vector)?;
-        if bytes.len() > snapshot.dimensions.saturating_mul(16).saturating_add(1024) {
+        if bytes.len() > snapshot.reservation() {
             return Err(too_large(&snapshot.index));
         }
+        snapshot.sizes.insert(hash.clone(), bytes.len());
         let target = embedding_target(&snapshot.index, digest, &hash)?;
         let request = Request::new(Verb::Sink, target.clone())
             .with_arg("content", ArgRef::Inline(bytes.clone()))
@@ -482,6 +504,7 @@ async fn save_embeddings(
                             &existing.bytes,
                         )
                         .ok_or_else(|| unreadable(&snapshot.index))?;
+                        snapshot.sizes.insert(hash.clone(), existing.bytes.len());
                         snapshot.embeddings.insert(hash.clone(), Arc::new(vector));
                         snapshot.flat = Arc::default();
                         continue;

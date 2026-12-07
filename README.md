@@ -139,7 +139,21 @@ Each file starts with its format version on the first line, a SHA-256 checksum o
 and a JSON body. The version 1 member list records names, text hashes, model settings and digest;
 each version 1 embedding records its index, digest, text hash and normalized vector. Neither
 contains passage or query text. The module bounds the active index to 64 MiB (67,108,864 bytes)
-using a conservative per-embedding reservation and refuses additions past that bound. The member
+and refuses additions past that bound. The room check counts the stored bytes of every entry it
+has read or written, and the member list's; it reserves `16 × dimensions + 1,024` bytes for an
+entry it has not read yet, and refuses to write an entry larger than that. So an index holds at
+least as many members as below, and usually more (a 768-dimensional entry measured 9,655 bytes
+over `ikigai-fs`, about 6,900 members in the bound):
+
+| Dimensions | Members guaranteed |
+|---|---|
+| 384 | 9,362 |
+| 768 | 5,041 |
+| 1,024 | 3,855 |
+| 1,536 | 2,621 |
+| 3,072 | 1,337 |
+
+The member list's own 8 MiB bound allows about 69,000 members with 40-byte names. The member
 list itself is limited to 8 MiB, so a file mount can reread it for a conditional write. 
 
 In the in-memory mount test with 5,000 distinct 768-dimensional passages (debug build, rustc
@@ -147,6 +161,11 @@ In the in-memory mount test with 5,000 distinct 768-dimensional passages (debug 
 took 3.48 seconds and made no embedder call. These measurements include neither a real file
 system nor network latency; run `cargo test --test persistence
 thousands_of_768_dimensional_members_survive_restart -- --nocapture` to measure the test host.
+Over the real `ikigai-fs` (`tests/fs_mount.rs`), every add rewrites the member list and syncs
+it, so adding is far slower: on a macOS laptop the debug build added about 1,000 of the 5,000
+members in the first five minutes. The full figures over a real file system are not yet
+recorded here; run `cargo test --test fs_mount five_thousand -- --nocapture` (set
+`VECTOR_FS_MEMBERS` for a smaller run) to measure a host.
 
 An unreadable file refuses reads, never silently becomes an empty index. Rebuilding with an intact
 member list keeps the members and replaces their vectors, including corrupt embedding files.
