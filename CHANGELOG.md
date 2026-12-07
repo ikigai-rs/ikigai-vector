@@ -7,11 +7,13 @@
   `STATE_TEMPLATE`, `STORED_EMBEDDING_TEMPLATE` and `MODEL_DIGEST_TEMPLATE` kernel mounts.
   Files use format version 1. No earlier release wrote persisted state, so there is no older
   format to migrate.
-- Text index descriptions say whether the index is persisted.
-- After publishing a member list, the module deletes the stored embeddings it no longer names; a
-  reader that finds a listed embedding missing re-reads the member list once. Hosts keep no quota
-  and run no collector for it.
-- The stored-size bound counts the bytes actually stored, reserving only for entries not yet read.
+- Plain text and Turtle index descriptions say whether the index is persisted.
+- After publishing a member list, the module attempts to delete the stored embeddings it no
+  longer names and reports unsuccessful removals. Readers retry a missing listed entry or a
+  transient read conflict once.
+- `MAX_STATE_BYTES` caps the active state at 64 MiB, including the member list and all referenced
+  entries, and `MAX_MEMBER_LIST_BYTES` caps the member list at 8 MiB. Both a live write and a
+  restart count the actual encoded bytes.
 
 ## 0.1.1
 

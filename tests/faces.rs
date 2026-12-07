@@ -197,6 +197,7 @@ fn the_index_and_declaration_faces() {
         format!("{i} <{V}declaration> <urn:vector:declaration:index:a>"),
         format!("{i} <{V}backend> \"flat\""),
         format!("{i} <{V}exact> \"true\"^^<{XSD}boolean>"),
+        format!("{i} <{V}persisted> \"false\"^^<{XSD}boolean>"),
         format!("{i} <{V}model> \"m\""),
         format!("{i} <{V}dimensions> \"4\"^^<{XSD}integer>"),
         format!("{i} <{V}memberCount> \"2\"^^<{XSD}integer>"),

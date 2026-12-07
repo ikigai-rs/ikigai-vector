@@ -58,13 +58,23 @@ Every sentence below is pinned by its words in `tests/faces.rs` (refusals by aut
   to do; a refusal of authority names the scope it takes; an unknown face lists the faces there
   are. **A query's text, and a passage's text, are never quoted back in a refusal**
   (`tests/backend.rs` and `tests/faces.rs` check it).
-- **Persistence refusals** name the index. Unreadable state says to rebuild. Oversized state
-  says the byte limit and how to replace it. An unavailable digest or failed write says which
-  mount to check, and a storage quota refusal names the index and the quota. An unavailable
-  state mount says to repair the mount before rebuilding. A transient read conflict names the
-  index and says to retry without recommending a rebuild. A committed write reports how many
-  stored entries it could not remove, using the singular or plural as appropriate. A rebuild that discards an unreadable
-  member list says to add its passages again. A digest over 127 bytes names the limit and the index before embedding. A stale state names both digests and says to rebuild. `tests/persistence.rs` checks these sentences and the persisted description line.
+- **Persistence status** is stated in words on the plain text description and as a boolean
+  `vector:persisted` statement on the Turtle face. A committed write adds a plain line saying
+  how many stored entries it could not remove, with the singular or plural count.
+- **Persistence refusals** name the index. Unreadable state says to rebuild. A recognized
+  unsupported format names the stored file kind, its version and the supported version.
+  Oversized state says the byte limit and how to replace it. An unavailable digest names its
+  mount. A failed write says to restore write access and retry, a concurrent publication
+  says to sink again, and a quota refusal suggests enlarging the mount or reducing the index.
+  A temporary write mount outage says to retry. A model digest that changes after the write
+  checks names both digests and says to sink again.
+  An unavailable state mount says to repair the mount before rebuilding. A transient read
+  conflict says to retry without recommending a rebuild. A rebuild that discards an
+  unreadable member list says to add its passages again. A digest over 127 bytes names the
+  limit before embedding. A stale state names both digests and says to rebuild. An invalid
+  provider name says to fix the index declaration before rebuilding it. If a passage changes
+  between validation and embedding, the refusal names the passage and index and says to sink
+  again. No passage text is repeated.
 
 ### Not ours to fix, still ours to report
 
@@ -96,7 +106,8 @@ infer a conformance claim from a green build or from this file.
 | The index description and declaration faces | Pass | `tests/faces.rs` `the_index_and_declaration_faces`, `an_empty_index_answers_no_passages`; rustc 1.100.0 | every line and its words | |
 | Member, rebuild and `exists` answers | Pass | `tests/faces.rs` `the_member_answers`; rustc 1.100.0 | every line and its words | |
 | Every refusal sentence names its subject and what to do | Pass | `tests/faces.rs` `every_refusal_sentence`, `tests/authority.rs`; rustc 1.100.0 | each refusal's words; that no query or passage text is quoted | how a host displays core's error kinds |
-| Persistence status and refusals | Pass | `retryable_entry_reads_reread_the_list_once_without_rebuild_advice`, `a_failed_collection_delete_is_reported_without_failing_the_write`, and `members_survive_a_restart` in `tests/persistence.rs`; `the_index_and_declaration_faces` in `tests/faces.rs`; rustc 1.100.1 | exact status lines and refusal words | how a client reads them aloud |
+| Persistence status and collection notices | Pass | `members_survive_a_restart`, `the_turtle_index_description_says_the_index_is_persisted`, `a_failed_collection_delete_is_reported_without_failing_the_write`, `a_rebuild_reports_multiple_failed_collection_deletes` in `tests/persistence.rs` and `the_index_and_declaration_faces` in `tests/faces.rs`; rustc 1.100.1 | plain text, Turtle, and singular and plural notices | how a client reads them aloud |
+| Persistence refusals | Pass | `unsupported_versions_name_the_file_and_version`, `retryable_member_list_reads_retry_once_without_rebuild_advice`, `add_refuses_mount_quota_before_calling_the_model`, `late_write_failure_names_both_mounts_and_says_to_retry`, `a_concurrent_commit_is_not_overwritten_by_a_stale_writer`, `a_provider_name_is_validated_on_load_and_before_embedding` in `tests/persistence.rs`; rustc 1.100.1 | refusal wording and next steps | how a host displays core's error kinds |
 | Automated WCAG checker (for example axe) | Blocked | this crate emits no HTML, so there is no page here to run one on | | |
 | Screen reader reading the faces and the refusals | Blocked | no screen reader has been used on this output | | everything a listener hears |
 

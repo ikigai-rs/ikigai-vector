@@ -12,7 +12,7 @@ use std::time::Instant;
 
 use common::*;
 use ikigai_core::{
-    ArgSpec, Bindings, Capability, Description, Endpoint, EndpointSpace, Error, FnEndpoint,
+    ArgSpec, Bindings, Body, Capability, Description, Endpoint, EndpointSpace, Error, FnEndpoint,
     Grammar, Invocation, Iri, ReprType, Representation, UriTemplate, Verb,
 };
 use ikigai_vector::{
@@ -60,9 +60,8 @@ struct CountingFiles {
     entry_reads: Arc<AtomicUsize>,
 }
 
-#[async_trait]
-impl Endpoint for CountingFiles {
-    async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation, Error> {
+impl CountingFiles {
+    fn record(&self, inv: &Invocation<'_>) {
         if inv.request.verb == Verb::Source
             && inv
                 .request
@@ -72,7 +71,19 @@ impl Endpoint for CountingFiles {
         {
             self.entry_reads.fetch_add(1, Ordering::SeqCst);
         }
+    }
+}
+
+#[async_trait]
+impl Endpoint for CountingFiles {
+    async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation, Error> {
+        self.record(inv);
         self.inner.invoke(inv).await
+    }
+
+    async fn invoke_body(&self, inv: &Invocation<'_>) -> Result<Representation<Body>, Error> {
+        self.record(inv);
+        self.inner.invoke_body(inv).await
     }
 
     fn describe(&self) -> Description {
@@ -81,10 +92,14 @@ impl Endpoint for CountingFiles {
 }
 
 fn host(root: &Path) -> Host {
-    counting_host(root, Arc::default())
+    mount_host(root, None)
 }
 
 fn counting_host(root: &Path, entry_reads: Arc<AtomicUsize>) -> Host {
+    mount_host(root, Some(entry_reads))
+}
+
+fn mount_host(root: &Path, entry_reads: Option<Arc<AtomicUsize>>) -> Host {
     let root = root.to_path_buf();
     Host::with_mounts(Vectors::new().with_persistence(), "flat", move |digest| {
         let active_digest = FnEndpoint::new("model-digest", move |inv| {
@@ -108,32 +123,43 @@ fn counting_host(root: &Path, entry_reads: Arc<AtomicUsize>) -> Host {
                 .input(ArgSpec::new("provider").class(XSD_STRING).optional())
                 .output("text/plain"),
         );
-        EndpointSpace::new()
-            .bind(
+        let space = EndpointSpace::new().bind(
+            UriTemplate::parse(MODEL_DIGEST_TEMPLATE).unwrap(),
+            active_digest,
+        );
+        let files = ikigai_fs::FileEndpoint::new(root);
+        if let Some(entry_reads) = entry_reads {
+            space.bind(
                 Files,
                 CountingFiles {
-                    inner: ikigai_fs::FileEndpoint::new(root),
+                    inner: files,
                     entry_reads,
                 },
             )
-            .bind(
-                UriTemplate::parse(MODEL_DIGEST_TEMPLATE).unwrap(),
-                active_digest,
-            )
+        } else {
+            space.bind(Files, files)
+        }
     })
 }
 
 /// The index grants and the file grants the real mount judges by path.
 fn fs_writer(n: &str) -> Capability {
-    Capability::scoped([
+    fs_writer_with_delete(n, true)
+}
+
+fn fs_writer_with_delete(n: &str, delete: bool) -> Capability {
+    let base = [
         write_index_scope(n),
         FS.to_string(),
         "urn:cap:fs:read:state".to_string(),
         "urn:cap:fs:read:embedding".to_string(),
         "urn:cap:fs:write:state".to_string(),
         "urn:cap:fs:write:embedding".to_string(),
-        "urn:cap:fs:delete:embedding".to_string(),
-    ])
+    ];
+    Capability::scoped(
+        base.into_iter()
+            .chain(delete.then(|| "urn:cap:fs:delete:embedding".to_string())),
+    )
 }
 
 fn fs_reader(n: &str) -> Capability {
@@ -238,19 +264,33 @@ fn an_add_over_ikigai_fs_reuses_the_stored_entry_and_a_rebuild_replaces_it() {
         .next()
         .unwrap();
     let before = std::fs::read(&entry).unwrap();
+    let mut different = stored_json(&before);
+    different["vector"] = serde_json::json!([0.0, 1.0, 0.0, 0.0]);
+    let different = versioned_json("ikigai-vector-embedding 1", &different);
+    let removal = first
+        .remove("a", "p1", &fs_writer_with_delete("a", false))
+        .unwrap();
+    assert!(removal.ends_with("1 stored entry could not be removed\n"));
+    std::fs::write(&entry, &different).unwrap();
 
-    // Another index-a host over the same files: the add reuses the stored entry as it is.
     let second = host(&dir);
     second.put_passage("p1", P1);
-    second.remove("a", "p1", &fs_writer("a")).unwrap();
     second.add("a", "p1", &fs_writer("a")).unwrap();
-    assert_eq!(std::fs::read(&entry).unwrap(), before);
+    assert_eq!(std::fs::read(&entry).unwrap(), different);
+    assert!(second
+        .nearest("a", P2, "1", None, &fs_reader("a"))
+        .unwrap()
+        .contains("score 1.000000"));
 
-    // A rebuild after a restart keeps the member and its entry readable.
     let third = host(&dir);
     third.put_passage("p1", P1);
     third.rebuild("a", &fs_writer("a")).unwrap();
-    assert_eq!(exists(&host(&dir), "a", "p1"), "true");
+    assert_eq!(std::fs::read(&entry).unwrap(), before);
+    let restarted = host(&dir);
+    assert!(restarted
+        .nearest("a", P2, "1", None, &fs_reader("a"))
+        .unwrap()
+        .contains("score 0.000000"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -341,5 +381,25 @@ fn many_768_dimensional_members_over_ikigai_fs(count: usize) {
          all files {stored} bytes; first nearest after restart {first_nearest:?}; \
          delete {delete:?}; rebuild {rebuild:?}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn missing_filesystem_write_grants_refuse_before_embedding() {
+    let dir = root("no-write");
+    let h = host(&dir);
+    h.put_passage("p1", P1);
+    for grant in ["urn:cap:fs:write:state", "urn:cap:fs:write:embedding"] {
+        let writer = Capability::scoped([
+            write_index_scope("a"),
+            FS.to_string(),
+            "urn:cap:fs:read:state".into(),
+            "urn:cap:fs:read:embedding".into(),
+            grant.into(),
+        ]);
+        assert!(matches!(h.add("a", "p1", &writer), Err(Error::Denied(_))));
+        assert_eq!(h.embeds.load(Ordering::SeqCst), 0, "only {grant} granted");
+    }
+    assert!(files_under(&dir).is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }

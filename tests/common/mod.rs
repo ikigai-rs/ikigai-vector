@@ -42,11 +42,14 @@ pub fn passage(id: &str) -> String {
     format!("urn:example:passage:{id}")
 }
 
+type PassageReplacement = Arc<Mutex<Option<(String, String)>>>;
+
 pub struct Host {
     pub vectors: Vectors,
     pub kernel: Kernel,
     pub files: Arc<Mutex<BTreeMap<String, String>>>,
     pub passages: Arc<Mutex<BTreeMap<String, String>>>,
+    pub replace_passage_after_read: PassageReplacement,
     pub digest: Arc<Mutex<String>>,
     /// Every text the embed stub was handed, in order.
     pub embedded: Arc<Mutex<Vec<String>>>,
@@ -74,6 +77,7 @@ impl Host {
             ("index/b.ttl".to_string(), declaration(backend, None)),
         ])));
         let passages = Arc::new(Mutex::new(BTreeMap::<String, String>::new()));
+        let replace_passage_after_read: PassageReplacement = Arc::default();
         let digest = Arc::new(Mutex::new(DIGEST.to_string()));
         let embedded = Arc::new(Mutex::new(Vec::new()));
         let embeds = Arc::new(AtomicUsize::new(0));
@@ -100,16 +104,22 @@ impl Host {
         };
         let text_of = {
             let passages = passages.clone();
+            let replacement = replace_passage_after_read.clone();
             FnEndpoint::new("passage", move |inv| {
                 let id = inv.bindings.get("id").unwrap_or_default();
-                match passages.lock().unwrap().get(id) {
-                    Some(text) => Ok(Representation::new(
-                        ReprType::new("text/plain"),
-                        text.as_bytes().to_vec(),
-                    )
-                    .cacheable()),
-                    None => Err(Error::NotFound(format!("no passage {id}"))),
+                let mut passages = passages.lock().unwrap();
+                let Some(text) = passages.get(id) else {
+                    return Err(Error::NotFound(format!("no passage {id}")));
+                };
+                let repr =
+                    Representation::new(ReprType::new("text/plain"), text.as_bytes().to_vec());
+                let mut replacement = replacement.lock().unwrap();
+                if replacement.as_ref().is_some_and(|(target, _)| target == id) {
+                    let (_, next) = replacement.take().unwrap();
+                    passages.insert(id.to_owned(), next);
+                    return Ok(repr);
                 }
+                Ok(repr.cacheable())
             })
             .with_description(
                 Description::new("passage")
@@ -191,6 +201,7 @@ impl Host {
             kernel,
             files,
             passages,
+            replace_passage_after_read,
             digest,
             embedded,
             embeds,
@@ -311,4 +322,23 @@ pub fn reader(n: &str) -> Capability {
 /// A factory the backend test can wrap.
 pub fn flat_factory() -> BackendFactory {
     ikigai_vector::Flat::factory()
+}
+
+pub fn stored_json(bytes: &[u8]) -> serde_json::Value {
+    serde_json::from_slice(bytes.splitn(3, |b| *b == b'\n').nth(2).unwrap()).unwrap()
+}
+
+pub fn versioned_json(header: &str, json: &serde_json::Value) -> Vec<u8> {
+    versioned_body(header, &serde_json::to_vec(json).unwrap())
+}
+
+pub fn versioned_body(header: &str, body: &[u8]) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+    let checksum = Sha256::digest(body)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>();
+    let mut bytes = format!("{header}\n{checksum}\n").into_bytes();
+    bytes.extend_from_slice(body);
+    bytes
 }

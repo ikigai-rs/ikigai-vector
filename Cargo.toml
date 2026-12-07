@@ -24,6 +24,7 @@ async-trait = "0.1"
 # written, by the JSON library core already links; nothing is written by hand. 1.0 is the
 # floor of everything used here (`Value`, `json!`, `to_vec`).
 serde_json = "1"
+# The versioned member list and embedding files use derived, strict JSON shapes.
 serde = { version = "1", features = ["derive"] }
 # `{h}` in an embedding's name is the SHA-256 of the passage text (design, section 1).
 # Core's digests are BLAKE3, so the standard needs this crate; 0.10.9 is the version the

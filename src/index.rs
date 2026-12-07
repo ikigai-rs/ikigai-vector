@@ -6,6 +6,7 @@
 //! declaration, the member list and the embeddings. Its `source` describes it and never carries
 //! a vector.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -62,14 +63,12 @@ fn member_list_digest(passages: &[String]) -> String {
     format!("sha256:{}", sha256_hex(joined.as_bytes()))
 }
 
-/// Read a passage's text through the kernel under the caller's capability, and embed it with the
-/// declaration's model. Answers the digest and the L2-normalized vector, its length checked
-/// against the declaration.
-async fn embed_passage(
+/// Read and validate a passage through the kernel under the caller's capability.
+async fn read_passage(
     inv: &Invocation<'_>,
     declaration: &Declaration,
     passage: &str,
-) -> Result<(String, String, Vec<f32>)> {
+) -> Result<String> {
     let n = &declaration.index;
     let repr = match inv.source(&iri(passage)?).await {
         Ok(repr) => repr,
@@ -85,7 +84,7 @@ async fn embed_passage(
         }
         Err(e) => return Err(e),
     };
-    let text = std::str::from_utf8(&repr.bytes).map_err(|_| Error::InvalidArgument {
+    let text = String::from_utf8(repr.bytes).map_err(|_| Error::InvalidArgument {
         name: "p".to_string(),
         detail: format!("the passage {passage} is not UTF-8 text, so it cannot be embedded"),
     })?;
@@ -95,6 +94,17 @@ async fn embed_passage(
             detail: format!("the passage {passage} has no text to embed"),
         });
     }
+    Ok(text)
+}
+
+/// Embed validated text. The caller keeps no passage text in the index or its backend.
+async fn embed_passage(
+    inv: &Invocation<'_>,
+    declaration: &Declaration,
+    passage: &str,
+    text: &str,
+) -> Result<(String, Vec<f32>)> {
+    let n = &declaration.index;
     let embedded = embed(
         inv,
         &declaration.model,
@@ -117,7 +127,7 @@ async fn embed_passage(
             declaration.model
         ))
     })?;
-    Ok((embedded.digest, sha256_hex(text.as_bytes()), vector))
+    Ok((embedded.digest, vector))
 }
 
 /// The refusal when the declaration no longer builds the vectors the index holds.
@@ -133,6 +143,15 @@ fn declaration_changed(n: &str, held: &Declaration, now: &Declaration) -> Error 
         count(held.dimensions, "dimension", "dimensions"),
         rebuild_hint(n)
     ))
+}
+
+fn require_checked_digest(n: &str, checked: &str, actual: &str) -> Result<()> {
+    if checked != actual {
+        return Err(Error::Conflict(format!(
+            "the model digest of index `{n}` changed from {checked} to {actual} after storage write checks; sink it again"
+        )));
+    }
+    Ok(())
 }
 
 fn collection_notice(failed: usize) -> String {
@@ -211,6 +230,11 @@ impl IndexEndpoint {
                 Triple::new(subject.clone(), term("exact"), Literal::from(exact)),
                 Triple::new(
                     subject.clone(),
+                    term("persisted"),
+                    Literal::from(restored.is_some()),
+                ),
+                Triple::new(
+                    subject.clone(),
                     term("model"),
                     Literal::new_simple_literal(&d.model),
                 ),
@@ -269,16 +293,13 @@ impl IndexEndpoint {
         let factory = self.inner.factory(&declaration.backend)?.clone();
         let stored = self.inner.stored(inv, n).await?;
         let persistent = stored.mounted() && declaration.backend == FLAT;
-        let discarded_members = matches!(
-            stored,
-            Stored::File(_, State::Corrupt | State::Oversize | State::OversizeMembers)
-        );
+        let from_file =
+            matches!(&stored, Stored::File(_, state) if !matches!(state, State::Retired));
+        let discarded_members = from_file && !matches!(&stored, Stored::File(_, State::Ready(_)));
         let members: Vec<String> = match &stored {
             Stored::File(_, State::Ready(prior)) => prior.members.keys().cloned().collect(),
             // Rebuilding replaces unreadable bytes rather than trusting a partial member list.
-            Stored::File(_, State::Corrupt | State::Oversize | State::OversizeMembers) => {
-                Vec::new()
-            }
+            _ if discarded_members => Vec::new(),
             _ => self
                 .inner
                 .indexes
@@ -292,12 +313,41 @@ impl IndexEndpoint {
         let mut digest: Option<String> = None;
         let mut snapshot = persistent.then(|| Snapshot::empty(&declaration));
         let mut backend = (!persistent).then(|| factory(declaration.dimensions));
-        if let Some(snapshot) = &snapshot {
-            snapshot.check_rebuild_room(&members)?;
-            snapshot.current_digest(inv).await?;
+        if persistent || from_file {
+            persistence::check_state_sink(inv, n).await?;
         }
-        for passage in &members {
-            let (got, hash, vector) = embed_passage(inv, &declaration, passage).await?;
+        let mut prepared = Vec::new();
+        let checked_digest = if let Some(snapshot) = &snapshot {
+            snapshot.check_rebuild_room(&members)?;
+            let active = snapshot.current_digest(inv).await?;
+            let mut checked = BTreeSet::new();
+            for passage in &members {
+                let text = read_passage(inv, &declaration, passage).await?;
+                let hash = sha256_hex(text.as_bytes());
+                checked.insert(hash.clone());
+                prepared.push(hash);
+            }
+            snapshot.check_rebuild_minimum_size(checked.len())?;
+            for hash in &prepared {
+                if checked.remove(hash) {
+                    persistence::check_entry_sink(inv, n, &active, hash).await?;
+                }
+            }
+            Some(active)
+        } else {
+            None
+        };
+        for (index, passage) in members.iter().enumerate() {
+            // Avoid holding the corpus text in memory. If it changed between reads, do
+            // not embed text whose derived storage target we did not check.
+            let text = read_passage(inv, &declaration, passage).await?;
+            let hash = sha256_hex(text.as_bytes());
+            if prepared.get(index).is_some_and(|held| held != &hash) {
+                return Err(Error::Conflict(format!(
+                    "passage {passage} changed while rebuilding index `{n}`; sink it again"
+                )));
+            }
+            let (got, vector) = embed_passage(inv, &declaration, passage, &text).await?;
             match &digest {
                 Some(held) if *held != got => {
                     return Err(Error::Conflict(format!(
@@ -309,8 +359,8 @@ impl IndexEndpoint {
                 _ => digest = Some(got),
             }
             if let Some(snapshot) = &mut snapshot {
-                snapshot.insert(passage, hash, vector)?;
-                snapshot.check_room(None)?;
+                let held = digest.as_deref().expect("the embedder answered a digest");
+                snapshot.insert_rebuilt(passage, held, hash, vector)?;
             } else if let Some(backend) = &mut backend {
                 backend.insert(passage, &vector);
             }
@@ -318,6 +368,9 @@ impl IndexEndpoint {
         let (count_line, failed) = if let Some(mut snapshot) = snapshot {
             snapshot.digest.clone_from(&digest);
             snapshot.check_digest(inv).await?;
+            if let (Some(checked), Some(actual)) = (&checked_digest, &digest) {
+                require_checked_digest(n, checked, actual)?;
+            }
             let failed = persistence::save(
                 inv,
                 n,
@@ -331,13 +384,6 @@ impl IndexEndpoint {
             (count(snapshot.members.len(), "member", "members"), failed)
         } else {
             let backend = backend.expect("volatile rebuild has a backend");
-            let from_file = matches!(
-                stored,
-                Stored::File(
-                    _,
-                    State::Ready(_) | State::Corrupt | State::Oversize | State::OversizeMembers
-                )
-            );
             let failed = if from_file {
                 // A rebuild to a different backend retires the previous flat snapshot.
                 persistence::save(inv, n, &stored, None, self.inner.snapshots.as_ref(), false)
@@ -402,8 +448,9 @@ impl Endpoint for IndexEndpoint {
         Description::new(INDEX_ID)
             .title("Vector index")
             .summary(
-                "Index {n}, a cache of its members' vectors held by the declared backend. source \
-                 describes it, never its vectors: the backend, whether answers are exact, the \
+                "Index {n}, a cache of its members' vectors. A flat index can persist through \
+                 host-bound storage. source describes it, never its vectors: the backend, whether \
+                 answers are exact, whether the index is persisted, the \
                  model and the digest its vectors were made with, the dimensions, the member \
                  count, the digest of the member list and the bound on k (text/plain by default, \
                  as=text/turtle). sink with no body rebuilds it from its declaration, its member \
@@ -476,7 +523,8 @@ impl MemberEndpoint {
                 &declaration,
             ));
         }
-        let (digest, _, vector) = embed_passage(inv, &declaration, p).await?;
+        let text = read_passage(inv, &declaration, p).await?;
+        let (digest, vector) = embed_passage(inv, &declaration, p, &text).await?;
         announce(inv, n).await?;
         let line = {
             let mut indexes = self.inner.indexes.lock().expect("index lock");
@@ -538,16 +586,21 @@ impl MemberEndpoint {
             }
             None => Snapshot::empty(declaration),
         };
-        snapshot.current_digest(inv).await?;
+        let active = snapshot.current_digest(inv).await?;
         persistence::hydrate(inv, &mut snapshot).await?;
-        snapshot.check_room(Some(p))?;
-        let (digest, hash, vector) = embed_passage(inv, declaration, p).await?;
+        let text = read_passage(inv, declaration, p).await?;
+        let hash = sha256_hex(text.as_bytes());
+        snapshot.check_room(Some((p, &hash)))?;
+        persistence::check_state_sink(inv, n).await?;
+        persistence::check_entry_sink(inv, n, &active, &hash).await?;
+        let (digest, vector) = embed_passage(inv, declaration, p, &text).await?;
         if let Some(held) = &snapshot.digest {
             if held != &digest {
                 return Err(digest_mismatch(n, &declaration.model, held, &digest));
             }
         }
         snapshot.check_against(inv, &digest).await?;
+        require_checked_digest(n, &active, &digest)?;
         snapshot.digest = Some(digest);
         let (verb, preposition) = if snapshot.members.contains_key(p) {
             ("refreshed", "in")
@@ -766,5 +819,31 @@ impl Endpoint for ChangeEndpoint {
                     .input(index_n_binding())
                     .output(TEXT),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ikigai_core::{Bindings, Capability, Request};
+
+    #[test]
+    fn member_add_enforces_the_exact_grant_without_kernel_admission() {
+        let endpoint = MemberEndpoint {
+            inner: crate::Vectors::new().with_persistence().inner,
+        };
+        let request = Request::new(
+            Verb::Sink,
+            iri("urn:vector:member:index:a:passage:urn:example:p").unwrap(),
+        );
+        let mut bindings = Bindings::new();
+        bindings.insert("n", "a");
+        bindings.insert("p", "urn:example:p");
+        let capability = Capability::scoped([write_index_scope("b"), FS_READ.to_string()]);
+        let inv = Invocation::detached(&request, &bindings, &capability);
+        assert!(
+            matches!(futures::executor::block_on(endpoint.invoke(&inv)), Err(Error::Denied(why))
+            if why.to_string().contains(&write_index_scope("a")))
+        );
     }
 }

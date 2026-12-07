@@ -103,7 +103,8 @@ readable set of graphs), never one index filtered afterward (design, section 4).
 Persistence is off by default. Use `Vectors::new().with_persistence()` before calling `space()`,
 and bind the three persistence mounts beside the declaration, passage and embedding endpoints.
 With the opt-in and a bound state mount, the built-in flat backend persists; without either, the
-index remains in memory. Other backends remain in memory.
+index remains in memory. Other backends remain in memory. The index description reports this
+in plain text and as `vector:persisted` in Turtle.
 
 - `STATE_TEMPLATE` (`urn:vector:state:index:{n}`) holds the member list and model settings
   for index `n`. Its `source` returns `text/plain` and returns `NotFound` only if the file does
@@ -114,13 +115,14 @@ index remains in memory. Other backends remain in memory.
   holds one embedding. `d` is the lowercase hexadecimal encoding of the UTF-8 bytes of the model
   digest, and `h` is the lowercase SHA-256 of passage text. `source` returns `text/plain`;
   `sink` supports the same atomic conditional writes, and `delete` removes the entry. The module
-  creates an entry before publishing the member list, and after publishing deletes the entries
-  the previous list named and the new one does not (a member `delete`, a changed passage, a
-  rebuild). A reader that finds a listed entry missing re-reads the member list once, since a
+  creates an entry before publishing the member list. After publishing, it tries to delete
+  the entries the previous list named and the new one does not (a member `delete`, a changed
+  passage, a rebuild). A reader that finds a listed entry missing re-reads the member list once, since a
   writer may have collected it after the reader's read; still missing, it refuses. If the mount
   reports that a file changed while being read, the module retries once and asks the caller to
-  retry if the conflict persists. Rebuild can replace an entry conditionally. When an add or refresh encounters an existing valid entry for
-  the same digest and text hash, the stored vector wins. The model digest is limited to 127 bytes
+  retry if the conflict persists. Rebuild can replace an entry conditionally. When an add or
+  refresh encounters an existing valid entry for the same digest and text hash, the stored
+  vector wins. The model digest is limited to 127 bytes
   so its hexadecimal name fits within a 255-byte file-name component.
 - `MODEL_DIGEST_TEMPLATE` (`urn:vector:model-digest:index:{n}`) returns the active digest as
   `text/plain` without embedding, given `model=` and an optional `provider=`. It must return the
@@ -131,27 +133,29 @@ index write grant; their `source` and digest `source` require either that grant 
 read grant. The host must not expose persisted vectors to a caller lacking the corresponding
 index grant. State and embedding files must be read without stale caches across kernels; notify
 kernels of external changes or serve reads uncacheably. The module bounds the active index and
-makes a best-effort attempt to collect the entries it stops using. The stored-embedding mount must answer Delete. Over `ikigai-fs`, the writer needs
-`urn:cap:fs:delete:` on the embedding directory. An interrupted write or failed collection can
+makes a best-effort attempt to collect the entries it stops using. The stored-embedding mount
+must answer Delete. Over `ikigai-fs`, the writer needs `urn:cap:fs:delete:` on the embedding
+directory. An interrupted write or failed collection can
 leave an unreferenced entry behind. A committed write reports how many entries it could not remove.
 Normal reads ignore unreferenced entries. An add of the same text may reuse one if valid, or
-replace it if unreadable. Unreferenced entries do not count toward the active index's size limit.
+replace it if unreadable. A rebuild also replaces an unreadable entry that its new list needs.
+Unreferenced entries do not count toward the active index's size limit.
 
 Before each delete, collection checks the current member list's content ID and only decodes
 the list when that ID changes. An uncacheable mount still serves one Source per delete, since
 the file contract has no content-ID-only read. A list can still be published between the check
-and the delete,
-or a writer can reuse an entry before publishing its list. The mount does not coordinate those
-operations atomically.
+and the delete, or a writer can reuse an entry before publishing its list. The mount does not
+coordinate those operations atomically.
 
 Each file starts with its format version on the first line, a SHA-256 checksum on the second,
 and a JSON body. The version 1 member list records names, text hashes, model settings and digest;
 each version 1 embedding records its index, digest, text hash and normalized vector. Neither
 contains passage or query text. The module bounds the active index to 64 MiB (67,108,864 bytes),
 including the encoded member list and each referenced entry once. The same stored bytes count
-on write and after restart. Before embedding, the room check reserves `16 × dimensions + 1,024`
-bytes for a new entry, which is also its maximum encoded size. The member list is limited to
-8 MiB (8,388,608 bytes) so a file mount can reread it for a conditional write.
+on write and after restart. Before embedding an add, the room check reserves
+`16 × dimensions + 1,024` bytes for a new entry, which is also its maximum encoded size. The
+member list is limited to 8 MiB (8,388,608 bytes) so a file mount can reread it for a conditional
+write.
 
 The conservative counts below assume distinct text, passage names of at most 40 bytes,
 120 bytes per list row, and 4,096 bytes of list overhead. Smaller vectors or shared text can fit
@@ -165,22 +169,29 @@ more members. These counts include the member list and hold after a restart.
 | 1,536 | 2,609 |
 | 3,072 | 1,334 |
 
-In the in-memory mount test with 5,000 distinct 768-dimensional passages (debug build, rustc
-1.100.1), the 5,000th add wrote 484,849 bytes and took 35.6 ms; the first nearest after a restart
-took 3.48 seconds and made no embedder call. These measurements include neither a real file
-system nor network latency; run `cargo test --test persistence
-thousands_of_768_dimensional_members_survive_restart -- --nocapture` to measure the test host.
 Over real `ikigai-fs` (`tests/fs_mount.rs`), each add still rewrites the member list, but an
 unchanged list reuses the in-memory snapshot regardless of the mount's media type. The old
 cache key assumed bare `text/plain`, so the `.v1` grammar's answer forced every prior embedding
-to be read again. CI runs the filesystem test with 200 members. Run
+to be read again. Before adding write preflight, a debug build on macOS arm64 with rustc 1.100.1
+took 213.75 s for 5,000 adds,
+the first nearest after a restart took 7.67 s with zero model calls, one delete took 93.74 ms,
+and rebuilding 4,999 members took 47.58 s. The member list was 475,194 bytes and all files
+totaled 48,750,194 bytes. CI runs the filesystem test with 200 members. Run
 `cargo test --test fs_mount -- --ignored --nocapture` to measure 5,000 (set
 `VECTOR_FS_MEMBERS` for another count).
 
-An unreadable file refuses reads, never silently becomes an empty index. Rebuilding with an intact
+Before embedding, a persisted add or rebuild checks the passage inputs, the known size limits,
+the digest mount, and write admission on the exact state and stored-embedding targets. The
+module checks Sink through a conditional comparison that cannot change the target's bytes.
+This catches missing grants and other early refusals, but does not reserve future capacity or
+guarantee publication. A mount may still fail later, for example when the actual bytes exceed
+its quota or a concurrent commit wins.
+
+An unreadable file refuses reads, never silently becomes an empty index. A recognized file header
+with an unsupported version names that version and the supported version. Rebuilding with an intact
 member list keeps the members and replaces their vectors, including corrupt embedding files.
-Rebuilding from a corrupt or oversized member list that the mount can return starts an empty list,
-since its members cannot be trusted; re-add them from the corpus. If the mount cannot return a
+Rebuilding from a corrupt, oversized, or unsupported member list that the mount can return
+starts an empty list, since its members cannot be trusted. Re-add them from the corpus. If the mount cannot return a
 file at all, repair the mount before rebuilding.
 
 ## Caching: take nearest's names as a value

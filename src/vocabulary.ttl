@@ -74,6 +74,13 @@ vector:exact a rdf:Property ;
     rdfs:comment "Whether an index's answers are exact. An approximate backend says false."@en ;
     rdfs:range xsd:boolean .
 
+vector:persisted a rdf:Property ;
+    rdfs:isDefinedBy <https://ikigai-rs.dev/ns/vector> ;
+    rdfs:label "persisted"@en ;
+    rdfs:comment "Whether the index's members and embeddings are persisted through host-bound storage."@en ;
+    rdfs:domain vector:Index ;
+    rdfs:range xsd:boolean .
+
 vector:modelDigest a rdf:Property ;
     rdfs:isDefinedBy <https://ikigai-rs.dev/ns/vector> ;
     rdfs:label "model digest"@en ;
