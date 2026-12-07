@@ -58,10 +58,17 @@ fn root(name: &str) -> PathBuf {
 struct CountingFiles {
     inner: ikigai_fs::FileEndpoint,
     entry_reads: Arc<AtomicUsize>,
+    delete: Option<DeleteDuringRead>,
+}
+
+struct DeleteDuringRead {
+    after: usize,
+    writer: Host,
+    member: String,
 }
 
 impl CountingFiles {
-    fn record(&self, inv: &Invocation<'_>) {
+    async fn record(&self, inv: &Invocation<'_>) {
         if inv.request.verb == Verb::Source
             && inv
                 .request
@@ -69,7 +76,16 @@ impl CountingFiles {
                 .as_str()
                 .starts_with(STORED_EMBEDDING_PREFIX)
         {
-            self.entry_reads.fetch_add(1, Ordering::SeqCst);
+            let reads = self.entry_reads.fetch_add(1, Ordering::SeqCst) + 1;
+            if let Some(delete) = self.delete.as_ref().filter(|delete| delete.after == reads) {
+                let answer = delete
+                    .writer
+                    .kernel
+                    .issue(member(Verb::Delete, "a", &delete.member), &fs_writer("a"))
+                    .await
+                    .unwrap();
+                assert!(!text(&answer).contains("could not be removed"));
+            }
         }
     }
 }
@@ -77,12 +93,12 @@ impl CountingFiles {
 #[async_trait]
 impl Endpoint for CountingFiles {
     async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation, Error> {
-        self.record(inv);
+        self.record(inv).await;
         self.inner.invoke(inv).await
     }
 
     async fn invoke_body(&self, inv: &Invocation<'_>) -> Result<Representation<Body>, Error> {
-        self.record(inv);
+        self.record(inv).await;
         self.inner.invoke_body(inv).await
     }
 
@@ -92,14 +108,18 @@ impl Endpoint for CountingFiles {
 }
 
 fn host(root: &Path) -> Host {
-    mount_host(root, None)
+    mount_host(root, None, None)
 }
 
 fn counting_host(root: &Path, entry_reads: Arc<AtomicUsize>) -> Host {
-    mount_host(root, Some(entry_reads))
+    mount_host(root, Some(entry_reads), None)
 }
 
-fn mount_host(root: &Path, entry_reads: Option<Arc<AtomicUsize>>) -> Host {
+fn mount_host(
+    root: &Path,
+    entry_reads: Option<Arc<AtomicUsize>>,
+    delete: Option<DeleteDuringRead>,
+) -> Host {
     let root = root.to_path_buf();
     Host::with_mounts(Vectors::new().with_persistence(), "flat", move |digest| {
         let active_digest = FnEndpoint::new("model-digest", move |inv| {
@@ -134,6 +154,7 @@ fn mount_host(root: &Path, entry_reads: Option<Arc<AtomicUsize>>) -> Host {
                 CountingFiles {
                     inner: files,
                     entry_reads,
+                    delete,
                 },
             )
         } else {
@@ -462,10 +483,20 @@ fn refresh_after_restart_with_a_tight_run_budget_collects_old_entry() {
     refresh_with_charged_mount(100, Some(730_000));
 }
 
-fn refresh_with_charged_mount(count: usize, budget: Option<u64>) {
+const QUERY: &str = "stored query";
+
+fn fixture_hash(i: usize) -> String {
+    use sha2::{Digest, Sha256};
+    if i == 0 {
+        format!("{:x}", Sha256::digest(QUERY))
+    } else {
+        format!("{i:064x}")
+    }
+}
+
+fn seed_384(dir: &Path, count: usize) -> PathBuf {
     use serde_json::json;
     use std::collections::BTreeMap;
-    let dir = root("refresh-limit");
     let digest = digest_hex(DIGEST);
     let entry_dir = dir.join("embedding/a").join(&digest);
     std::fs::create_dir_all(&entry_dir).unwrap();
@@ -474,7 +505,7 @@ fn refresh_with_charged_mount(count: usize, budget: Option<u64>) {
     let mut vector = vec![0; 384];
     vector[0] = 1;
     for i in 0..count {
-        let hash = format!("{i:064x}");
+        let hash = fixture_hash(i);
         let mut body = serde_json::to_vec(
             &json!({"index":"a", "digest":DIGEST, "hash":hash, "vector":vector}),
         )
@@ -497,11 +528,21 @@ fn refresh_with_charged_mount(count: usize, budget: Option<u64>) {
         state.len()
     );
     std::fs::write(dir.join("state/a.v1"), state).unwrap();
-    let restart = host(&dir);
-    restart.declare(
+    entry_dir
+}
+
+fn declare_384(host: &Host) {
+    host.declare(
         "a",
         &declaration("flat", Some(5)).replace("dimensions 4", "dimensions 384"),
     );
+}
+
+fn refresh_with_charged_mount(count: usize, budget: Option<u64>) {
+    let dir = root(&format!("refresh-limit-{count}"));
+    let entry_dir = seed_384(&dir, count);
+    let restart = host(&dir);
+    declare_384(&restart);
     restart.put_passage("p0000", &format!("vec:1,{}", vec!["0"; 383].join(",")));
     let answer = if let Some(budget) = budget {
         text(
@@ -516,8 +557,114 @@ fn refresh_with_charged_mount(count: usize, budget: Option<u64>) {
         restart.add("a", "p0000", &fs_writer("a")).unwrap()
     };
     assert!(!answer.contains("could not be removed"), "{answer}");
-    assert!(!entry_dir.join(format!("{:064x}.v1", 0)).exists());
+    assert!(!entry_dir.join(format!("{}.v1", fixture_hash(0))).exists());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn restarted_reader_reuses_entries_after_concurrent_delete_under_tight_budget() {
+    race_after_restart(100, Some(730_000));
+}
+
+#[test]
+#[ignore = "9,207 members, 384 dimensions, 66,870,635 stored bytes over ikigai-fs"]
+fn restarted_reader_reuses_entries_after_concurrent_delete_at_384_dimension_limit() {
+    race_after_restart(9207, None);
+}
+
+fn nearest_with_budget(host: &Host, budget: Option<u64>) -> Result<String, Error> {
+    let request = request(
+        Verb::Source,
+        "urn:vector:nearest:index:a",
+        &[("text", QUERY), ("k", "1")],
+    );
+    let mut context = ikigai_core::IssueContext::new();
+    if let Some(budget) = budget {
+        context = context.with_memory_limit(budget);
+    }
+    futures::executor::block_on(
+        host.kernel
+            .issue_with_context(request, &fs_reader("a"), context),
+    )
+    .map(|answer| text(&answer))
+}
+
+fn race_after_restart(count: usize, budget: Option<u64>) {
+    let started = Instant::now();
+    let dir = root(&format!("read-race-{count}"));
+    seed_384(&dir, count);
+    let writer = host(&dir);
+    declare_384(&writer);
+    nearest_with_budget(&writer, None).unwrap();
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    let restart = mount_host(
+        &dir,
+        Some(reads.clone()),
+        Some(DeleteDuringRead {
+            after: count / 2,
+            writer,
+            member: format!("p{:04}", count - 1),
+        }),
+    );
+    declare_384(&restart);
+    let result = nearest_with_budget(&restart, budget);
+    eprintln!(
+        "race at {count} members: {:?}, {} entry reads, answer {result:?}",
+        started.elapsed(),
+        reads.load(Ordering::SeqCst)
+    );
+    assert!(result.unwrap().contains(&passage("p0000")));
+    assert_eq!(reads.load(Ordering::SeqCst), count);
+    assert_eq!(restart.embeds.load(Ordering::SeqCst), 0);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn restarted_reader_names_the_run_byte_budget_and_says_to_ask_again() {
+    let dir = root("read-budget");
+    seed_384(&dir, 2);
+    let restart = host(&dir);
+    declare_384(&restart);
+    // The smaller budget stops the member list, the larger stops the first embedding.
+    for budget in [100, 1_000] {
+        let why = nearest_with_budget(&restart, Some(budget)).unwrap_err();
+        assert!(
+            matches!(&why, Error::OverBudget { detail } if detail == "the run's byte budget stopped the read of stored state for index `a`; ask again"),
+            "{why:?}"
+        );
+    }
+    assert_eq!(restart.embeds.load(Ordering::SeqCst), 0);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn restarted_reader_names_the_missing_entry_under_tight_budget() {
+    missing_after_restart(100, Some(730_000));
+}
+
+#[test]
+#[ignore = "9,101-member real-filesystem missing-entry regression"]
+fn restarted_reader_names_the_missing_entry_at_9101_members() {
+    missing_after_restart(9101, None);
+}
+
+fn missing_after_restart(count: usize, budget: Option<u64>) {
+    let dir = root(&format!("read-missing-{count}"));
+    let entry_dir = seed_384(&dir, count);
+    let hash = fixture_hash(count - 1);
+    std::fs::remove_file(entry_dir.join(format!("{hash}.v1"))).unwrap();
+    let restart = host(&dir);
+    declare_384(&restart);
+    let why = nearest_with_budget(&restart, budget).unwrap_err();
+    assert!(
+        matches!(why, Error::Endpoint(ref detail) if *detail == format!(
+            "the stored state of index `a` cannot be read because stored embedding `{hash}` is missing; rebuild it with `sink urn:vector:index:name:a` to repair it"
+        )),
+        "{why:?}"
+    );
+    assert_eq!(restart.embeds.load(Ordering::SeqCst), 0);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

@@ -348,19 +348,26 @@ impl Inner {
         }
         // A listed entry that is gone may have been collected by a writer that published a
         // newer member list after this one was read: re-read the list once, then refuse.
-        let mut attempts = 0;
+        let mut partial = None;
         loop {
-            attempts += 1;
             let stored = self.stored(inv, n).await?;
             let Some(snapshot) = stored.snapshot(n)?.cloned() else {
                 return Ok(None);
             };
             snapshot.check_digest(inv).await?;
             let mut hydrated = (*snapshot).clone();
+            if let Some(prior) = &partial {
+                hydrated.reuse_hydrated(prior);
+            }
             match persistence::hydrate_or_missing(inv, &mut hydrated).await? {
                 persistence::Hydration::Complete => {}
-                _ if attempts < 2 => continue,
-                persistence::Hydration::Missing => return Err(persistence::unreadable(n)),
+                _ if partial.is_none() => {
+                    partial = Some(hydrated);
+                    continue;
+                }
+                persistence::Hydration::Missing(hash) => {
+                    return Err(persistence::missing_entry(n, &hash));
+                }
                 persistence::Hydration::Retry => return Err(persistence::retry_read(n)),
             }
             let hydrated = Arc::new(hydrated);

@@ -95,6 +95,21 @@ fn unavailable(n: &str) -> Error {
     Error::Endpoint(format!("the stored state of index `{n}` is unavailable; repair its state mount, then {} to repair it", rebuild_hint(n)))
 }
 
+fn read_budget(n: &str) -> Error {
+    Error::OverBudget {
+        detail: format!(
+            "the run's byte budget stopped the read of stored state for index `{n}`; ask again"
+        ),
+    }
+}
+
+pub(crate) fn missing_entry(n: &str, hash: &str) -> Error {
+    Error::Endpoint(format!(
+        "the stored state of index `{n}` cannot be read because stored embedding `{hash}` is missing; {} to repair it",
+        rebuild_hint(n)
+    ))
+}
+
 fn member_list_too_large(n: &str) -> Error {
     Error::Endpoint(format!("the member list of index `{n}` exceeds {MAX_MEMBER_LIST_BYTES} bytes; use fewer members, or {} to replace it", rebuild_hint(n)))
 }
@@ -197,6 +212,24 @@ impl Snapshot {
             sizes: BTreeMap::new(),
             flat: Arc::default(),
             list_bytes: 0,
+        }
+    }
+
+    /// Carry validated entries across a list retry, not across an embedding identity change.
+    pub(crate) fn reuse_hydrated(&mut self, prior: &Self) {
+        if self.index != prior.index
+            || self.digest != prior.digest
+            || self.dimensions != prior.dimensions
+        {
+            return;
+        }
+        for hash in self.members.values().collect::<BTreeSet<_>>() {
+            if let Some((vector, size)) = prior.embeddings.get(hash).zip(prior.sizes.get(hash)) {
+                self.embeddings
+                    .entry(hash.clone())
+                    .or_insert_with(|| vector.clone());
+                self.sizes.entry(hash.clone()).or_insert(*size);
+            }
         }
     }
 
@@ -378,6 +411,7 @@ impl Snapshot {
         let repr = match inv.issue(req).await {
             Ok(repr) => repr,
             Err(e @ (Error::Denied(_) | Error::DepthExceeded { .. })) => return Err(e),
+            Err(Error::OverBudget { .. }) => return Err(read_budget(n)),
             Err(_) => return Err(unavailable()),
         };
         let got = std::str::from_utf8(&repr.bytes)
@@ -531,16 +565,16 @@ fn read_embedding(
 
 /// Load embeddings only after the caller has checked the current model digest.
 pub(crate) async fn hydrate(inv: &Invocation<'_>, snapshot: &mut Snapshot) -> Result<()> {
-    match hydrate_or_missing(inv, snapshot).await? {
+    match hydrate_entries(inv, snapshot, false).await? {
         Hydration::Complete => Ok(()),
-        Hydration::Missing => Err(unreadable(&snapshot.index)),
+        Hydration::Missing(hash) => Err(missing_entry(&snapshot.index, &hash)),
         Hydration::Retry => Err(retry_read(&snapshot.index)),
     }
 }
 
 pub(crate) enum Hydration {
     Complete,
-    Missing,
+    Missing(String),
     Retry,
 }
 
@@ -549,20 +583,87 @@ pub(crate) async fn hydrate_or_missing(
     inv: &Invocation<'_>,
     snapshot: &mut Snapshot,
 ) -> Result<Hydration> {
+    hydrate_entries(inv, snapshot, true).await
+}
+
+/// On the read path, hold a window of one encoded entry. Only the decoded, size-checked
+/// vector survives. Charging all raw bytes permanently would leave no room for a second
+/// member list near the state size limit, even if every surviving vector were reused.
+async fn entry_window(
+    inv: &Invocation<'_>,
+    target: &ikigai_core::Iri,
+    limit: usize,
+) -> Result<Option<EntryWindow>> {
+    let body = inv.source_body(target).await?.bytes;
+    if body.len_hint().is_some_and(|len| len > limit as u64) {
+        return Ok(None);
+    }
+    if let Some(bytes) = body.as_bytes() {
+        return Ok(Some(EntryWindow {
+            bytes: bytes.clone(),
+            _held: Vec::new(),
+        }));
+    }
+    let mut stream = body.into_stream();
+    let mut bytes = Vec::new();
+    let mut held = Vec::new();
+    while let Some(chunk) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+        let chunk = chunk?;
+        if chunk.len() > limit - bytes.len() {
+            return Ok(None);
+        }
+        if !chunk.is_empty() {
+            if let Some(budget) = inv.memory_budget() {
+                held.push(budget.reserve(chunk.len() as u64)?);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+    }
+    Ok(Some(EntryWindow {
+        bytes: bytes.into(),
+        _held: held,
+    }))
+}
+
+struct EntryWindow {
+    bytes: ikigai_core::Bytes,
+    _held: Vec<ikigai_core::Reservation>,
+}
+
+async fn hydrate_entries(
+    inv: &Invocation<'_>,
+    snapshot: &mut Snapshot,
+    windowed: bool,
+) -> Result<Hydration> {
     let Some(digest) = snapshot.digest.as_deref() else {
         return Ok(Hydration::Complete);
     };
     let mut total = snapshot.sizes.values().copied().sum::<usize>() + snapshot.list_bytes;
+    if total > MAX_STATE_BYTES {
+        return Err(too_large(&snapshot.index));
+    }
     for hash in snapshot.members.values().collect::<BTreeSet<_>>() {
         if snapshot.embeddings.contains_key(hash) {
             continue;
         }
         let target = embedding_target(&snapshot.index, digest, hash)?;
-        let repr = match inv.source(&target).await {
-            Ok(repr) => repr,
-            Err(Error::NotFound(_)) => return Ok(Hydration::Missing),
+        let answer = if windowed {
+            entry_window(inv, &target, snapshot.reservation()).await
+        } else {
+            inv.source(&target).await.map(|repr| {
+                Some(EntryWindow {
+                    bytes: repr.bytes.into(),
+                    _held: Vec::new(),
+                })
+            })
+        };
+        let entry = match answer {
+            Ok(Some(entry)) => entry,
+            Ok(None) => return Err(unreadable(&snapshot.index)),
+            Err(Error::NotFound(_)) => return Ok(Hydration::Missing(hash.clone())),
             Err(e) if retryable_read(&e) => return Ok(Hydration::Retry),
             Err(e @ (Error::Denied(_) | Error::DepthExceeded { .. })) => return Err(e),
+            Err(Error::OverBudget { .. }) => return Err(read_budget(&snapshot.index)),
             Err(_) => return Err(unavailable(&snapshot.index)),
         };
         let vector = read_embedding(
@@ -570,13 +671,13 @@ pub(crate) async fn hydrate_or_missing(
             digest,
             hash,
             snapshot.dimensions,
-            &repr.bytes,
+            &entry.bytes,
         )?;
-        total = total.saturating_add(repr.bytes.len());
+        total = total.saturating_add(entry.bytes.len());
         if total > MAX_STATE_BYTES {
             return Err(too_large(&snapshot.index));
         }
-        snapshot.sizes.insert(hash.clone(), repr.bytes.len());
+        snapshot.sizes.insert(hash.clone(), entry.bytes.len());
         snapshot.embeddings.insert(hash.clone(), Arc::new(vector));
     }
     Ok(Hydration::Complete)
@@ -779,6 +880,7 @@ pub(crate) async fn load(inv: &Invocation<'_>, cache: &Cache, n: &str) -> Result
         Err(Error::NotFound(_)) => return Ok(Stored::Missing),
         Err(e @ (Error::Denied(_) | Error::DepthExceeded { .. })) => return Err(e),
         Err(e) if retryable_read(&e) => return Err(retry_read(n)),
+        Err(Error::OverBudget { .. }) => return Err(read_budget(n)),
         Err(_) => return Err(unavailable(n)),
     };
     let id = repr.content_id();
