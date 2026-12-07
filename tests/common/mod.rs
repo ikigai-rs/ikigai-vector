@@ -127,7 +127,9 @@ impl Host {
                 let text = inv.inline_str("text")?.to_string();
                 embeds.fetch_add(1, Ordering::SeqCst);
                 embedded.lock().unwrap().push(text.clone());
-                let vector: Vec<f64> = if text.starts_with("vec768:") {
+                let vector: Vec<f64> = if text.starts_with("vec65536:") {
+                    (0..65536).map(|i| f64::from(i % 251) - 125.5).collect()
+                } else if text.starts_with("vec768:") {
                     (0..768)
                         .map(|i| f64::from((i * 97 % 251) as u32) - 125.5)
                         .collect()

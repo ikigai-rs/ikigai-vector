@@ -117,8 +117,9 @@ index remains in memory. Other backends remain in memory.
   creates an entry before publishing the member list, and after publishing deletes the entries
   the previous list named and the new one does not (a member `delete`, a changed passage, a
   rebuild). A reader that finds a listed entry missing re-reads the member list once, since a
-  writer may have collected it after the reader's read; still missing, it refuses. Rebuild can
-  replace an entry conditionally. When an add or refresh encounters an existing valid entry for
+  writer may have collected it after the reader's read; still missing, it refuses. If the mount
+  reports that a file changed while being read, the module retries once and asks the caller to
+  retry if the conflict persists. Rebuild can replace an entry conditionally. When an add or refresh encounters an existing valid entry for
   the same digest and text hash, the stored vector wins. The model digest is limited to 127 bytes
   so its hexadecimal name fits within a 255-byte file-name component.
 - `MODEL_DIGEST_TEMPLATE` (`urn:vector:model-digest:index:{n}`) returns the active digest as
@@ -129,43 +130,52 @@ All three mounts run under the caller's capability. State and embedding `sink` r
 index write grant; their `source` and digest `source` require either that grant or the exact index
 read grant. The host must not expose persisted vectors to a caller lacking the corresponding
 index grant. State and embedding files must be read without stale caches across kernels; notify
-kernels of external changes or serve reads uncacheably. The host keeps no quota and runs no
-collector for this module: the module bounds what it stores and removes what it stops using.
-Over `ikigai-fs`, the writer needs `urn:cap:fs:delete:` on the embedding directory for that
-removal; without it, or after an interrupted write, an unreferenced entry is left behind. It is
-never read, and it is not counted in the bound.
+kernels of external changes or serve reads uncacheably. The module bounds the active index and
+makes a best-effort attempt to collect the entries it stops using. The stored-embedding mount must answer Delete. Over `ikigai-fs`, the writer needs
+`urn:cap:fs:delete:` on the embedding directory. An interrupted write or failed collection can
+leave an unreferenced entry behind. A committed write reports how many entries it could not remove.
+Normal reads ignore unreferenced entries. An add of the same text may reuse one if valid, or
+replace it if unreadable. Unreferenced entries do not count toward the active index's size limit.
+
+Before each delete, collection checks the current member list's content ID and only decodes
+the list when that ID changes. An uncacheable mount still serves one Source per delete, since
+the file contract has no content-ID-only read. A list can still be published between the check
+and the delete,
+or a writer can reuse an entry before publishing its list. The mount does not coordinate those
+operations atomically.
 
 Each file starts with its format version on the first line, a SHA-256 checksum on the second,
 and a JSON body. The version 1 member list records names, text hashes, model settings and digest;
 each version 1 embedding records its index, digest, text hash and normalized vector. Neither
-contains passage or query text. The module bounds the active index to 64 MiB (67,108,864 bytes)
-and refuses additions past that bound. The room check counts the stored bytes of every entry it
-has read or written, and the member list's; it reserves `16 × dimensions + 1,024` bytes for an
-entry it has not read yet, and refuses to write an entry larger than that. So an index holds at
-least as many members as below, and usually more (a 768-dimensional entry measured 9,655 bytes
-over `ikigai-fs`, about 6,900 members in the bound):
+contains passage or query text. The module bounds the active index to 64 MiB (67,108,864 bytes),
+including the encoded member list and each referenced entry once. The same stored bytes count
+on write and after restart. Before embedding, the room check reserves `16 × dimensions + 1,024`
+bytes for a new entry, which is also its maximum encoded size. The member list is limited to
+8 MiB (8,388,608 bytes) so a file mount can reread it for a conditional write.
+
+The conservative counts below assume distinct text, passage names of at most 40 bytes,
+120 bytes per list row, and 4,096 bytes of list overhead. Smaller vectors or shared text can fit
+more members. These counts include the member list and hold after a restart.
 
 | Dimensions | Members guaranteed |
 |---|---|
-| 384 | 9,362 |
-| 768 | 5,041 |
-| 1,024 | 3,855 |
-| 1,536 | 2,621 |
-| 3,072 | 1,337 |
-
-The member list's own 8 MiB bound allows about 69,000 members with 40-byte names. The member
-list itself is limited to 8 MiB, so a file mount can reread it for a conditional write. 
+| 384 | 9,207 |
+| 768 | 4,995 |
+| 1,024 | 3,828 |
+| 1,536 | 2,609 |
+| 3,072 | 1,334 |
 
 In the in-memory mount test with 5,000 distinct 768-dimensional passages (debug build, rustc
 1.100.1), the 5,000th add wrote 484,849 bytes and took 35.6 ms; the first nearest after a restart
 took 3.48 seconds and made no embedder call. These measurements include neither a real file
 system nor network latency; run `cargo test --test persistence
 thousands_of_768_dimensional_members_survive_restart -- --nocapture` to measure the test host.
-Over the real `ikigai-fs` (`tests/fs_mount.rs`), every add rewrites the member list and syncs
-it, so adding is far slower: on a macOS laptop the debug build added about 1,000 of the 5,000
-members in the first six and a half minutes. The full figures over a real file system are not
-yet recorded here. CI runs the same test with 200 members; run `cargo test --test fs_mount --
---ignored --nocapture` (set `VECTOR_FS_MEMBERS` for another count) to measure a host.
+Over real `ikigai-fs` (`tests/fs_mount.rs`), each add still rewrites the member list, but an
+unchanged list reuses the in-memory snapshot regardless of the mount's media type. The old
+cache key assumed bare `text/plain`, so the `.v1` grammar's answer forced every prior embedding
+to be read again. CI runs the filesystem test with 200 members. Run
+`cargo test --test fs_mount -- --ignored --nocapture` to measure 5,000 (set
+`VECTOR_FS_MEMBERS` for another count).
 
 An unreadable file refuses reads, never silently becomes an empty index. Rebuilding with an intact
 member list keeps the members and replaces their vectors, including corrupt embedding files.

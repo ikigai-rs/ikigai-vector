@@ -357,11 +357,11 @@ impl Inner {
             };
             snapshot.check_digest(inv).await?;
             let mut hydrated = (*snapshot).clone();
-            if !persistence::hydrate_or_missing(inv, &mut hydrated).await? {
-                if attempts < 2 {
-                    continue;
-                }
-                return Err(persistence::unreadable(n));
+            match persistence::hydrate_or_missing(inv, &mut hydrated).await? {
+                persistence::Hydration::Complete => {}
+                _ if attempts < 2 => continue,
+                persistence::Hydration::Missing => return Err(persistence::unreadable(n)),
+                persistence::Hydration::Retry => return Err(persistence::retry_read(n)),
             }
             let hydrated = Arc::new(hydrated);
             if let Some(cache) = &self.snapshots {

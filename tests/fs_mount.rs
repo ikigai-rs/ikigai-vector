@@ -4,13 +4,16 @@
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use async_trait::async_trait;
 use std::time::Instant;
 
 use common::*;
 use ikigai_core::{
-    ArgSpec, Bindings, Capability, Description, EndpointSpace, Error, FnEndpoint, Grammar, Iri,
-    ReprType, Representation, UriTemplate, Verb,
+    ArgSpec, Bindings, Capability, Description, Endpoint, EndpointSpace, Error, FnEndpoint,
+    Grammar, Invocation, Iri, ReprType, Representation, UriTemplate, Verb,
 };
 use ikigai_vector::{
     read_index_scope, write_index_scope, Vectors, MODEL_DIGEST_TEMPLATE, STATE_PREFIX,
@@ -52,7 +55,36 @@ fn root(name: &str) -> PathBuf {
     dir
 }
 
+struct CountingFiles {
+    inner: ikigai_fs::FileEndpoint,
+    entry_reads: Arc<AtomicUsize>,
+}
+
+#[async_trait]
+impl Endpoint for CountingFiles {
+    async fn invoke(&self, inv: &Invocation<'_>) -> Result<Representation, Error> {
+        if inv.request.verb == Verb::Source
+            && inv
+                .request
+                .target
+                .as_str()
+                .starts_with(STORED_EMBEDDING_PREFIX)
+        {
+            self.entry_reads.fetch_add(1, Ordering::SeqCst);
+        }
+        self.inner.invoke(inv).await
+    }
+
+    fn describe(&self) -> Description {
+        self.inner.describe()
+    }
+}
+
 fn host(root: &Path) -> Host {
+    counting_host(root, Arc::default())
+}
+
+fn counting_host(root: &Path, entry_reads: Arc<AtomicUsize>) -> Host {
     let root = root.to_path_buf();
     Host::with_mounts(Vectors::new().with_persistence(), "flat", move |digest| {
         let active_digest = FnEndpoint::new("model-digest", move |inv| {
@@ -77,7 +109,13 @@ fn host(root: &Path) -> Host {
                 .output("text/plain"),
         );
         EndpointSpace::new()
-            .bind(Files, ikigai_fs::FileEndpoint::new(root))
+            .bind(
+                Files,
+                CountingFiles {
+                    inner: ikigai_fs::FileEndpoint::new(root),
+                    entry_reads,
+                },
+            )
             .bind(
                 UriTemplate::parse(MODEL_DIGEST_TEMPLATE).unwrap(),
                 active_digest,
@@ -177,6 +215,19 @@ fn a_restart_over_ikigai_fs_answers_without_the_model() {
 }
 
 #[test]
+fn the_second_add_over_ikigai_fs_reads_no_stored_entries() {
+    let dir = root("typed-cache");
+    let entry_reads = Arc::new(AtomicUsize::new(0));
+    let host = counting_host(&dir, entry_reads.clone());
+    host.put_passage("p1", P1);
+    host.put_passage("p2", P2);
+    host.add("a", "p1", &fs_writer("a")).unwrap();
+    host.add("a", "p2", &fs_writer("a")).unwrap();
+    assert_eq!(entry_reads.load(Ordering::SeqCst), 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn an_add_over_ikigai_fs_reuses_the_stored_entry_and_a_rebuild_replaces_it() {
     let dir = root("reuse");
     let first = host(&dir);
@@ -266,7 +317,9 @@ fn many_768_dimensional_members_over_ikigai_fs(count: usize) {
     // The query's text is a stored passage's, so its stored vector answers: no model call.
     assert_eq!(restart.embeds.load(Ordering::SeqCst), 0);
 
+    let started = Instant::now();
     restart.remove("a", "p0000", &fs_writer("a")).unwrap();
+    let delete = started.elapsed();
     let after_delete = host(&dir);
     after_delete.declare("a", &declaration);
     assert_eq!(exists(&after_delete, "a", "p0000"), "false");
@@ -286,7 +339,7 @@ fn many_768_dimensional_members_over_ikigai_fs(count: usize) {
     eprintln!(
         "{count} members over ikigai-fs: adds {adds:?}; member list {state} bytes; \
          all files {stored} bytes; first nearest after restart {first_nearest:?}; \
-         rebuild {rebuild:?}"
+         delete {delete:?}; rebuild {rebuild:?}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

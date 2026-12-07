@@ -135,6 +135,17 @@ fn declaration_changed(n: &str, held: &Declaration, now: &Declaration) -> Error 
     ))
 }
 
+fn collection_notice(failed: usize) -> String {
+    if failed == 0 {
+        String::new()
+    } else {
+        format!(
+            "{} could not be removed\n",
+            count(failed, "stored entry", "stored entries")
+        )
+    }
+}
+
 /// The endpoint at [`INDEX_TEMPLATE`](crate::INDEX_TEMPLATE).
 pub(crate) struct IndexEndpoint {
     pub(crate) inner: Arc<Inner>,
@@ -304,10 +315,10 @@ impl IndexEndpoint {
                 backend.insert(passage, &vector);
             }
         }
-        let count_line = if let Some(mut snapshot) = snapshot {
+        let (count_line, failed) = if let Some(mut snapshot) = snapshot {
             snapshot.digest.clone_from(&digest);
             snapshot.check_digest(inv).await?;
-            persistence::save(
+            let failed = persistence::save(
                 inv,
                 n,
                 &stored,
@@ -317,7 +328,7 @@ impl IndexEndpoint {
             )
             .await?;
             self.inner.indexes.lock().expect("index lock").remove(n);
-            count(snapshot.members.len(), "member", "members")
+            (count(snapshot.members.len(), "member", "members"), failed)
         } else {
             let backend = backend.expect("volatile rebuild has a backend");
             let from_file = matches!(
@@ -327,11 +338,13 @@ impl IndexEndpoint {
                     State::Ready(_) | State::Corrupt | State::Oversize | State::OversizeMembers
                 )
             );
-            if from_file {
+            let failed = if from_file {
                 // A rebuild to a different backend retires the previous flat snapshot.
                 persistence::save(inv, n, &stored, None, self.inner.snapshots.as_ref(), false)
-                    .await?;
-            }
+                    .await?
+            } else {
+                0
+            };
             let mut indexes = self.inner.indexes.lock().expect("index lock");
             let now: Vec<String> = indexes
                 .get(n)
@@ -351,7 +364,7 @@ impl IndexEndpoint {
                     backend,
                 },
             );
-            line
+            (line, failed)
         };
         announce(inv, n).await?;
         let digest = match digest {
@@ -363,8 +376,9 @@ impl IndexEndpoint {
         } else {
             ""
         };
+        let collection = collection_notice(failed);
         Ok(plain(format!(
-            "rebuilt index {n}: {count_line}, model {} {digest}{recovery}\n",
+            "rebuilt index {n}: {count_line}, model {} {digest}{recovery}\n{collection}",
             declaration.model
         )))
     }
@@ -524,9 +538,9 @@ impl MemberEndpoint {
             }
             None => Snapshot::empty(declaration),
         };
-        snapshot.check_room(Some(p))?;
         snapshot.current_digest(inv).await?;
         persistence::hydrate(inv, &mut snapshot).await?;
+        snapshot.check_room(Some(p))?;
         let (digest, hash, vector) = embed_passage(inv, declaration, p).await?;
         if let Some(held) = &snapshot.digest {
             if held != &digest {
@@ -543,7 +557,7 @@ impl MemberEndpoint {
         snapshot.insert(p, hash, vector)?;
         snapshot.set_max_k(declaration.max_k);
         announce(inv, n).await?;
-        persistence::save(
+        let failed = persistence::save(
             inv,
             n,
             stored,
@@ -553,8 +567,9 @@ impl MemberEndpoint {
         )
         .await?;
         announce(inv, n).await?;
+        let collection = collection_notice(failed);
         Ok(plain(format!(
-            "{verb} {p} {preposition} index {n}: {}\n",
+            "{verb} {p} {preposition} index {n}: {}\n{collection}",
             count(snapshot.members.len(), "member", "members")
         )))
     }
@@ -578,7 +593,7 @@ impl MemberEndpoint {
                 )));
             }
             announce(inv, n).await?;
-            persistence::save(
+            let failed = persistence::save(
                 inv,
                 n,
                 &stored,
@@ -588,7 +603,10 @@ impl MemberEndpoint {
             )
             .await?;
             announce(inv, n).await?;
-            return Ok(plain(format!("removed {p} from index {n}: {members}\n")));
+            let collection = collection_notice(failed);
+            return Ok(plain(format!(
+                "removed {p} from index {n}: {members}\n{collection}"
+            )));
         }
         let held = {
             let indexes = self.inner.indexes.lock().expect("index lock");

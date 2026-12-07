@@ -25,6 +25,11 @@ struct Mount {
     fail_before_publish: Arc<AtomicBool>,
     fail_member_list: Arc<AtomicBool>,
     fail_read: Arc<AtomicBool>,
+    retry_list_reads: Arc<Mutex<usize>>,
+    retry_reads: Arc<Mutex<usize>>,
+    fail_delete: Arc<AtomicBool>,
+    entry_reads: Arc<AtomicUsize>,
+    typed_state: bool,
     over_budget: Arc<AtomicBool>,
     written: Arc<AtomicUsize>,
     /// Served once, in place of the member list: a reader that read before a writer published.
@@ -66,6 +71,13 @@ impl Mount {
                         return Err(Error::Endpoint("mount read failed".into()));
                     }
                     mount.reads.lock().unwrap().push(n.to_string());
+                    let mut retries = mount.retry_list_reads.lock().unwrap();
+                    if *retries > 0 {
+                        *retries -= 1;
+                        return Err(Error::Endpoint(format!(
+                            "`{n}` changed on disk while the request was being served; retry"
+                        )));
+                    }
                     if let Some(stale) = mount.stale_once.lock().unwrap().take() {
                         return Ok(stale);
                     }
@@ -95,7 +107,12 @@ impl Mount {
                     return Err(Error::Endpoint("staging did not finish".to_string()));
                 }
                 mount.written.fetch_add(bytes.len(), Ordering::SeqCst);
-                files.insert(n.to_string(), file(bytes));
+                let published = if mount.typed_state {
+                    Representation::new(ReprType::new("text/plain;charset=utf-8"), bytes)
+                } else {
+                    file(bytes)
+                };
+                files.insert(n.to_string(), published);
                 if let Some(concurrent) = mount.after_publish.lock().unwrap().take() {
                     files.insert(n.to_string(), concurrent);
                 }
@@ -129,9 +146,20 @@ impl Mount {
                 );
                 let mut entries = embedding_mount.embeddings.lock().unwrap();
                 if inv.request.verb == Verb::Source {
+                    embedding_mount.entry_reads.fetch_add(1, Ordering::SeqCst);
+                    let mut retries = embedding_mount.retry_reads.lock().unwrap();
+                    if *retries > 0 {
+                        *retries -= 1;
+                        return Err(Error::Conflict(format!(
+                            "`{key}` changed while read; read it again"
+                        )));
+                    }
                     return entries.get(&key).cloned().ok_or(Error::NotFound(key));
                 }
                 if inv.request.verb == Verb::Delete {
+                    if embedding_mount.fail_delete.load(Ordering::SeqCst) {
+                        return Err(Error::Denied("the caller lacks the delete grant".into()));
+                    }
                     return entries
                         .remove(&key)
                         .map(|_| file(Vec::new()))
@@ -585,6 +613,14 @@ fn thousands_of_768_dimensional_members_survive_restart() {
         let before = mount.written.load(Ordering::SeqCst);
         let started = std::time::Instant::now();
         host.add("a", &id, &writer).unwrap();
+        if i == 4994 {
+            // The documented conservative edge includes the encoded member list.
+            let at_edge = mount.host();
+            assert!(describe(&at_edge, "a")
+                .unwrap()
+                .contains("\n4995 members\n"));
+            assert_eq!(at_edge.embeds.load(Ordering::SeqCst), 0);
+        }
         if i == 4999 {
             eprintln!(
                 "5000th add: {:?}, {} bytes written",
@@ -639,23 +675,21 @@ fn an_unavailable_digest_is_refused_before_embedding_a_new_member() {
 
 #[test]
 fn add_past_the_active_state_bound_refuses_before_embedding() {
-    use sha2::{Digest, Sha256};
     let mount = Mount::default();
-    let members: BTreeMap<String, String> = (0..63)
-        .map(|i| (passage(&format!("p{i}")), format!("{i:064x}")))
-        .collect();
-    let body = serde_json::to_vec(&serde_json::json!({
-        "index": "a", "model": "m", "provider": null, "dimensions": 65536,
-        "max_k": 5, "digest": DIGEST, "members": members
-    }))
-    .unwrap();
-    let checksum = Sha256::digest(&body)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>();
-    let mut bytes = format!("ikigai-vector-state 1\n{checksum}\n").into_bytes();
-    bytes.extend(body);
-    mount.replace("a", bytes);
+    let seed = mount.host();
+    seed.declare(
+        "a",
+        &declaration("flat", Some(5)).replace("dimensions 4", "dimensions 65536"),
+    );
+    for i in 0..100 {
+        let id = format!("p{i}");
+        seed.put_passage(&id, &format!("vec65536:{i}"));
+        if seed.add("a", &id, &writer("a")).is_err() {
+            assert!(i > 64);
+            break;
+        }
+        assert!(i < 99, "the fixture must reach the bound");
+    }
     let host = mount.host();
     host.declare(
         "a",
@@ -864,4 +898,123 @@ fn collection_keeps_an_entry_named_by_a_concurrent_list() {
     *mount.after_publish.lock().unwrap() = Some(concurrent);
     mount.host().remove("a", "p1", &writer("a")).unwrap();
     assert_eq!(exists(&mount.host(), "a", "p9").unwrap(), "true");
+}
+
+#[test]
+fn an_index_accepted_live_fits_after_restart() {
+    let mount = Mount::default();
+    let host = mount.host();
+    host.declare(
+        "a",
+        &declaration("flat", Some(5)).replace("dimensions 4", "dimensions 65536"),
+    );
+    for i in 0..70 {
+        let id = format!("p{i}");
+        host.put_passage(&id, &format!("vec65536:{i}"));
+        host.add("a", &id, &writer("a")).unwrap();
+    }
+    let restart = mount.host();
+    assert!(describe(&restart, "a").unwrap().contains("\n70 members\n"));
+    assert_eq!(restart.embeds.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn corrupt_unreferenced_entry_is_replaced_on_add() {
+    let mount = Mount::default();
+    let host = mount.host();
+    host.put_passage("p1", P1);
+    mount.fail_member_list.store(true, Ordering::SeqCst);
+    assert!(host.add("a", "p1", &writer("a")).is_err());
+    *mount
+        .embeddings
+        .lock()
+        .unwrap()
+        .values_mut()
+        .next()
+        .unwrap() = file(b"garbage".to_vec());
+    mount.fail_member_list.store(false, Ordering::SeqCst);
+    host.add("a", "p1", &writer("a")).unwrap();
+    assert_eq!(exists(&mount.host(), "a", "p1").unwrap(), "true");
+}
+
+#[test]
+fn retryable_entry_reads_reread_the_list_once_without_rebuild_advice() {
+    let mount = Mount::default();
+    let host = mount.host();
+    host.put_passage("p1", P1);
+    host.add("a", "p1", &writer("a")).unwrap();
+    *mount.retry_reads.lock().unwrap() = 1;
+    assert_eq!(exists(&mount.host(), "a", "p1").unwrap(), "true");
+    *mount.retry_reads.lock().unwrap() = 2;
+    let why = describe(&mount.host(), "a").unwrap_err().to_string();
+    assert!(
+        why.contains("`a`") && why.contains("retry") && !why.contains("rebuild"),
+        "{why}"
+    );
+    assert_eq!(*mount.retry_reads.lock().unwrap(), 0);
+}
+
+#[test]
+fn the_second_add_reads_no_entries_with_the_mounts_media_type() {
+    let mount = Mount {
+        typed_state: true,
+        ..Mount::default()
+    };
+    let host = mount.host();
+    host.put_passage("p1", P1);
+    host.put_passage("p2", P2);
+    host.add("a", "p1", &writer("a")).unwrap();
+    host.add("a", "p2", &writer("a")).unwrap();
+    assert_eq!(mount.entry_reads.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_failed_collection_delete_is_reported_without_failing_the_write() {
+    let mount = Mount::default();
+    let host = mount.host();
+    host.put_passage("p1", P1);
+    host.add("a", "p1", &writer("a")).unwrap();
+    mount.fail_delete.store(true, Ordering::SeqCst);
+    assert_eq!(host.remove("a", "p1", &writer("a")).unwrap(),
+        "removed urn:example:passage:p1 from index a: 0 members\n1 stored entry could not be removed\n");
+    assert_eq!(exists(&mount.host(), "a", "p1").unwrap(), "false");
+    assert_eq!(mount.embeddings.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn retryable_member_list_reads_retry_once_without_rebuild_advice() {
+    let mount = Mount::default();
+    let host = mount.host();
+    host.put_passage("p1", P1);
+    host.add("a", "p1", &writer("a")).unwrap();
+    mount.reads.lock().unwrap().clear();
+    *mount.retry_list_reads.lock().unwrap() = 1;
+    assert_eq!(exists(&mount.host(), "a", "p1").unwrap(), "true");
+    assert_eq!(mount.reads.lock().unwrap().as_slice(), ["a", "a"]);
+
+    mount.reads.lock().unwrap().clear();
+    *mount.retry_list_reads.lock().unwrap() = 2;
+    assert!(
+        matches!(describe(&mount.host(), "a"), Err(Error::Conflict(why))
+            if why == "the stored state of index `a` changed while it was being read; retry the request")
+    );
+    assert_eq!(mount.reads.lock().unwrap().as_slice(), ["a", "a"]);
+}
+
+#[test]
+fn a_rebuild_reports_multiple_failed_collection_deletes() {
+    let mount = Mount::default();
+    let host = mount.host();
+    host.put_passage("p1", P1);
+    host.put_passage("p2", P2);
+    host.add("a", "p1", &writer("a")).unwrap();
+    host.add("a", "p2", &writer("a")).unwrap();
+    host.set_digest(OTHER_DIGEST);
+    mount.fail_delete.store(true, Ordering::SeqCst);
+    assert_eq!(
+        host.rebuild("a", &writer("a")).unwrap(),
+        format!("rebuilt index a: 2 members, model m digest {OTHER_DIGEST}\n2 stored entries could not be removed\n")
+    );
+    assert_eq!(mount.embeddings.lock().unwrap().len(), 4);
+    assert_eq!(exists(&host, "a", "p1").unwrap(), "true");
 }

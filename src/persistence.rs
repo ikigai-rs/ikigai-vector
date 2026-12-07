@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::sync::{Arc, OnceLock};
 
-use ikigai_core::{ArgRef, ContentId, Error, Invocation, Request, Result, Verb};
+use ikigai_core::{ArgRef, ContentId, Error, Invocation, Representation, Request, Result, Verb};
 use serde::{Deserialize, Serialize};
 
 use crate::index::rebuild_hint;
@@ -15,7 +15,7 @@ use crate::{
 };
 
 const VERSION: &[u8] = b"ikigai-vector-state 1\n";
-/// The maximum conservative reservation for the active index and its encoded member list.
+/// Maximum encoded bytes for a member list and the distinct entries it references.
 pub const MAX_STATE_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum encoded member-list size, small enough for a conditional file sink to reread it.
 pub const MAX_MEMBER_LIST_BYTES: usize = 8 * 1024 * 1024;
@@ -58,6 +58,19 @@ pub(crate) fn unreadable(n: &str) -> Error {
     ))
 }
 
+pub(crate) fn retry_read(n: &str) -> Error {
+    Error::Conflict(format!(
+        "the stored state of index `{n}` changed while it was being read; retry the request"
+    ))
+}
+
+fn retryable_read(error: &Error) -> bool {
+    // ikigai-fs signals an unstable file with Conflict during streaming, or this
+    // Endpoint error when the name changed between walking it and opening it.
+    matches!(error, Error::Conflict(_) | Error::Unavailable(_))
+        || matches!(error, Error::Endpoint(why) if why.ends_with(" changed on disk while the request was being served; retry"))
+}
+
 fn unavailable(n: &str) -> Error {
     Error::Endpoint(format!("the stored state of index `{n}` is unavailable; repair its state mount, then {} to repair it", rebuild_hint(n)))
 }
@@ -97,6 +110,8 @@ pub(crate) struct Snapshot {
     sizes: BTreeMap<String, usize>,
     #[serde(skip)]
     flat: Arc<OnceLock<IndexState>>,
+    #[serde(skip)]
+    list_bytes: usize,
 }
 
 impl Snapshot {
@@ -113,6 +128,7 @@ impl Snapshot {
             dirty: BTreeSet::new(),
             sizes: BTreeMap::new(),
             flat: Arc::default(),
+            list_bytes: 0,
         }
     }
 
@@ -163,7 +179,21 @@ impl Snapshot {
         let extra = distinct.saturating_sub(hashes.len());
         if known
             .saturating_add(extra.saturating_mul(reservation))
-            .saturating_add(members_bytes)
+            .saturating_add(members_bytes.saturating_add(4096))
+            > MAX_STATE_BYTES
+        {
+            return Err(too_large(&self.index));
+        }
+        Ok(())
+    }
+
+    fn check_stored_size(&self, list_bytes: usize) -> Result<()> {
+        if self
+            .sizes
+            .values()
+            .copied()
+            .sum::<usize>()
+            .saturating_add(list_bytes)
             > MAX_STATE_BYTES
         {
             return Err(too_large(&self.index));
@@ -299,7 +329,7 @@ fn decode(n: &str, bytes: &[u8]) -> Option<State> {
     if checksum != sha256_hex(body).as_bytes() {
         return None;
     }
-    let Some(snap) = serde_json::from_slice::<Option<Snapshot>>(body).ok()? else {
+    let Some(mut snap) = serde_json::from_slice::<Option<Snapshot>>(body).ok()? else {
         return Some(State::Retired);
     };
     if snap.index != n
@@ -316,9 +346,7 @@ fn decode(n: &str, bytes: &[u8]) -> Option<State> {
             return None;
         }
     }
-    if snap.check_room(None).is_err() {
-        return None;
-    }
+    snap.list_bytes = bytes.len();
     Some(State::Ready(Arc::new(snap)))
 }
 
@@ -393,23 +421,28 @@ fn read_embedding(
 
 /// Load embeddings only after the caller has checked the current model digest.
 pub(crate) async fn hydrate(inv: &Invocation<'_>, snapshot: &mut Snapshot) -> Result<()> {
-    if hydrate_or_missing(inv, snapshot).await? {
-        Ok(())
-    } else {
-        Err(unreadable(&snapshot.index))
+    match hydrate_or_missing(inv, snapshot).await? {
+        Hydration::Complete => Ok(()),
+        Hydration::Missing => Err(unreadable(&snapshot.index)),
+        Hydration::Retry => Err(retry_read(&snapshot.index)),
     }
 }
 
-/// [`hydrate`], answering `false` when a listed entry is not found: a writer may have published
-/// a newer member list and collected that entry since this one was read, so the caller re-reads
-/// the member list once before calling it unreadable.
+pub(crate) enum Hydration {
+    Complete,
+    Missing,
+    Retry,
+}
+
+/// A writer may have replaced an entry or collected it after this list was read.
 pub(crate) async fn hydrate_or_missing(
     inv: &Invocation<'_>,
     snapshot: &mut Snapshot,
-) -> Result<bool> {
+) -> Result<Hydration> {
     let Some(digest) = snapshot.digest.as_deref() else {
-        return Ok(true);
+        return Ok(Hydration::Complete);
     };
+    let mut total = snapshot.sizes.values().copied().sum::<usize>() + snapshot.list_bytes;
     for hash in snapshot.members.values().collect::<BTreeSet<_>>() {
         if snapshot.embeddings.contains_key(hash) {
             continue;
@@ -417,7 +450,8 @@ pub(crate) async fn hydrate_or_missing(
         let target = embedding_target(&snapshot.index, digest, hash)?;
         let repr = match inv.source(&target).await {
             Ok(repr) => repr,
-            Err(Error::NotFound(_)) => return Ok(false),
+            Err(Error::NotFound(_)) => return Ok(Hydration::Missing),
+            Err(e) if retryable_read(&e) => return Ok(Hydration::Retry),
             Err(e @ (Error::Denied(_) | Error::DepthExceeded { .. })) => return Err(e),
             Err(_) => return Err(unavailable(&snapshot.index)),
         };
@@ -429,14 +463,20 @@ pub(crate) async fn hydrate_or_missing(
             &repr.bytes,
         )
         .ok_or_else(|| unreadable(&snapshot.index))?;
+        total = total.saturating_add(repr.bytes.len());
+        if total > MAX_STATE_BYTES {
+            return Err(too_large(&snapshot.index));
+        }
         snapshot.sizes.insert(hash.clone(), repr.bytes.len());
         snapshot.embeddings.insert(hash.clone(), Arc::new(vector));
     }
-    Ok(true)
+    Ok(Hydration::Complete)
 }
 
 /// The stored entries a member list names: (model digest, text hash).
-fn entries(snapshot: Option<&Snapshot>) -> BTreeSet<(String, String)> {
+type EntryNames = BTreeSet<(String, String)>;
+
+fn entries(snapshot: Option<&Snapshot>) -> EntryNames {
     snapshot
         .and_then(|s| s.digest.as_ref().map(|d| (d, &s.members)))
         .map(|(digest, members)| {
@@ -448,41 +488,78 @@ fn entries(snapshot: Option<&Snapshot>) -> BTreeSet<(String, String)> {
         .unwrap_or_default()
 }
 
-/// After a member list is published, delete the entries the previous one named and this one
-/// does not. A reader still holding the previous list re-reads it once when an entry it names
-/// is gone. A failed delete leaves an unreferenced entry, which a later add may reuse.
-/// The current list is checked again before each delete, but a concurrent publication can
-/// still occur between that check and the delete; the mount does not make them atomic.
-async fn collect(inv: &Invocation<'_>, n: &str, before: &Stored, after: Option<&Snapshot>) {
+#[derive(Default)]
+struct CollectionCheck {
+    last: Option<(ContentId, Option<EntryNames>)>,
+}
+
+impl CollectionCheck {
+    fn allows(
+        &mut self,
+        current: &Representation,
+        entry: &(String, String),
+        decode_list: impl FnOnce(&[u8]) -> Option<State>,
+    ) -> bool {
+        let id = current.content_id();
+        if self.last.as_ref().is_none_or(|(held, _)| *held != id) {
+            let named = match decode_list(&current.bytes) {
+                Some(State::Ready(snapshot)) => Some(entries(Some(&snapshot))),
+                Some(State::Retired) => Some(BTreeSet::new()),
+                _ => None,
+            };
+            self.last = Some((id, named));
+        }
+        self.last
+            .as_ref()
+            .and_then(|(_, named)| named.as_ref())
+            .is_some_and(|named| !named.contains(entry))
+    }
+}
+
+/// Consult the current list before each delete, decoding it only on a changed content ID.
+/// A concurrent publication can still land between the check and the delete.
+async fn collect(
+    inv: &Invocation<'_>,
+    n: &str,
+    before: &Stored,
+    after: Option<&Snapshot>,
+) -> usize {
     let Stored::File(_, State::Ready(old)) = before else {
-        return;
+        return 0;
     };
     let kept = entries(after);
-    for (digest, hash) in entries(Some(old)).difference(&kept) {
-        // Another writer may have published a list that uses this entry since our sink.
-        // Refuse to collect when the current list cannot be inspected.
-        let Ok(target) = iri(&format!("{STATE_PREFIX}{n}")) else {
-            continue;
-        };
-        let Ok(current) = inv.source(&target).await else {
-            continue;
-        };
-        match decode(n, &current.bytes) {
-            Some(State::Ready(current))
-                if !entries(Some(&current)).contains(&(digest.clone(), hash.clone())) => {}
-            Some(State::Retired) => {}
-            _ => continue,
+    let mut check = CollectionCheck::default();
+    let mut failed = 0;
+    for entry in entries(Some(old)).difference(&kept) {
+        let result = async {
+            let list = iri(&format!("{STATE_PREFIX}{n}"))?;
+            let current = inv.source(&list).await?;
+            if !check.allows(&current, entry, |bytes| decode(n, bytes)) {
+                // If the list was readable and names the entry, it should stay.
+                return Ok(check
+                    .last
+                    .as_ref()
+                    .is_some_and(|(_, named)| named.is_some()));
+            }
+            let target = embedding_target(n, &entry.0, &entry.1)?;
+            match inv.issue(Request::new(Verb::Delete, target)).await {
+                Ok(_) | Err(Error::NotFound(_)) => Ok(true),
+                Err(error) => Err(error),
+            }
         }
-        if let Ok(target) = embedding_target(n, digest, hash) {
-            let _ = inv.issue(Request::new(Verb::Delete, target)).await;
+        .await;
+        if !matches!(result, Ok(true)) {
+            failed += 1;
         }
     }
+    failed
 }
 
 async fn save_embeddings(
     inv: &Invocation<'_>,
     snapshot: &mut Snapshot,
     repair: bool,
+    before: &Stored,
 ) -> Result<()> {
     let Some(digest) = snapshot.digest.as_deref() else {
         return Ok(());
@@ -504,24 +581,33 @@ async fn save_embeddings(
         match inv.issue(request).await {
             Ok(_) => (),
             Err(Error::Conflict(_)) => {
-                let existing = inv
-                    .source(&target)
-                    .await
-                    .map_err(|_| unreadable(&snapshot.index))?;
+                let existing = inv.source(&target).await.map_err(|error| match error {
+                    e @ (Error::Denied(_) | Error::DepthExceeded { .. }) => e,
+                    e if retryable_read(&e) || matches!(e, Error::NotFound(_)) => {
+                        retry_read(&snapshot.index)
+                    }
+                    _ => unavailable(&snapshot.index),
+                })?;
                 if existing.bytes != bytes {
                     if !repair {
-                        let vector = read_embedding(
+                        if let Some(vector) = read_embedding(
                             &snapshot.index,
                             digest,
                             &hash,
                             snapshot.dimensions,
                             &existing.bytes,
-                        )
-                        .ok_or_else(|| unreadable(&snapshot.index))?;
-                        snapshot.sizes.insert(hash.clone(), existing.bytes.len());
-                        snapshot.embeddings.insert(hash.clone(), Arc::new(vector));
-                        snapshot.flat = Arc::default();
-                        continue;
+                        ) {
+                            snapshot.sizes.insert(hash.clone(), existing.bytes.len());
+                            snapshot.embeddings.insert(hash.clone(), Arc::new(vector));
+                            snapshot.flat = Arc::default();
+                            continue;
+                        }
+                        if matches!(before, Stored::File(_, State::Ready(prior))
+                            if prior.digest.as_deref() == Some(digest)
+                                && prior.members.values().any(|named| named == &hash))
+                        {
+                            return Err(unreadable(&snapshot.index));
+                        }
                     }
                     let replacement = Request::new(Verb::Sink, target.clone())
                         .with_arg("content", ArgRef::Inline(bytes))
@@ -562,11 +648,22 @@ impl Write for Bounded {
     }
 }
 
-pub(crate) type Cache = std::sync::Mutex<BTreeMap<String, (ContentId, State)>>;
+pub(crate) enum CacheKey {
+    Read(ContentId),
+    // A sink need not return a representation of the file. Compare what the next Source
+    // returns with the exact bytes published, then use the mount's content ID thereafter.
+    Published(Vec<u8>),
+}
+
+pub(crate) type Cache = std::sync::Mutex<BTreeMap<String, (CacheKey, State)>>;
 
 pub(crate) async fn load(inv: &Invocation<'_>, cache: &Cache, n: &str) -> Result<Stored> {
     let target = iri(&format!("{STATE_PREFIX}{n}"))?;
     let repr = match inv.source(&target).await {
+        Err(e) if retryable_read(&e) => inv.source(&target).await,
+        answer => answer,
+    };
+    let repr = match repr {
         Ok(repr) => repr,
         Err(Error::Unresolved(missing)) if missing == target => return Ok(Stored::Unmounted),
         Err(Error::Endpoint(detail)) if detail == "sub-requests require a kernel context" => {
@@ -574,6 +671,7 @@ pub(crate) async fn load(inv: &Invocation<'_>, cache: &Cache, n: &str) -> Result
         }
         Err(Error::NotFound(_)) => return Ok(Stored::Missing),
         Err(e @ (Error::Denied(_) | Error::DepthExceeded { .. })) => return Err(e),
+        Err(e) if retryable_read(&e) => return Err(retry_read(n)),
         Err(_) => return Err(unavailable(n)),
     };
     let id = repr.content_id();
@@ -583,8 +681,13 @@ pub(crate) async fn load(inv: &Invocation<'_>, cache: &Cache, n: &str) -> Result
     if repr.bytes.len() > MAX_MEMBER_LIST_BYTES {
         return Ok(Stored::File(id, State::OversizeMembers));
     }
-    if let Some((held, snapshot)) = cache.lock().expect("snapshot cache lock").get(n) {
-        if held == &id {
+    if let Some((held, snapshot)) = cache.lock().expect("snapshot cache lock").get_mut(n) {
+        let matches = match held {
+            CacheKey::Read(held) => *held == id,
+            CacheKey::Published(bytes) => bytes == &repr.bytes,
+        };
+        if matches {
+            *held = CacheKey::Read(id);
             return Ok(Stored::File(id, snapshot.clone()));
         }
     }
@@ -592,7 +695,7 @@ pub(crate) async fn load(inv: &Invocation<'_>, cache: &Cache, n: &str) -> Result
     cache
         .lock()
         .expect("snapshot cache lock")
-        .insert(n.to_string(), (id, snapshot.clone()));
+        .insert(n.to_string(), (CacheKey::Read(id), snapshot.clone()));
     Ok(Stored::File(id, snapshot))
 }
 
@@ -603,10 +706,7 @@ pub(crate) async fn save(
     mut snapshot: Option<&mut Snapshot>,
     cache: Option<&Cache>,
     repair: bool,
-) -> Result<()> {
-    if let Some(snapshot) = snapshot.as_deref_mut() {
-        save_embeddings(inv, snapshot, repair).await?;
-    }
+) -> Result<usize> {
     let mut bytes = Bounded(VERSION.to_vec());
     bytes.0.resize(VERSION.len() + 65, b'\n');
     let start = bytes.0.len();
@@ -614,6 +714,11 @@ pub(crate) async fn save(
         .map_err(|_| member_list_too_large(n))?;
     let checksum = sha256_hex(&bytes.0[start..]);
     bytes.0[VERSION.len()..start - 1].copy_from_slice(checksum.as_bytes());
+    if let Some(snapshot) = snapshot.as_deref_mut() {
+        save_embeddings(inv, snapshot, repair, stored).await?;
+        snapshot.check_stored_size(bytes.0.len())?;
+        snapshot.list_bytes = bytes.0.len();
+    }
     let request = Request::new(Verb::Sink, iri(&format!("{STATE_PREFIX}{n}"))?)
         .with_arg("content", ArgRef::Inline(bytes.0.clone()));
     let request = match stored {
@@ -623,26 +728,85 @@ pub(crate) async fn save(
         Stored::Missing => request.with_arg("if-none-match", ArgRef::Inline(b"*".to_vec())),
         Stored::Unmounted => unreachable!("save requires a state mount"),
     };
-    let content_id =
-        ikigai_core::Representation::new(ikigai_core::ReprType::new("text/plain"), bytes.0.clone())
-            .content_id();
     match inv.issue(request).await {
         Ok(_) => {
-            collect(inv, n, stored, snapshot.as_deref()).await;
-            if let (Some(cache), Some(snapshot)) = (cache, snapshot) {
-                let mut snapshot = snapshot.clone();
-                snapshot.dirty.clear();
+            let failed = collect(inv, n, stored, snapshot.as_deref()).await;
+            if let Some(cache) = cache {
+                let state = if let Some(snapshot) = snapshot {
+                    let mut snapshot = snapshot.clone();
+                    snapshot.dirty.clear();
+                    State::Ready(Arc::new(snapshot))
+                } else {
+                    State::Retired
+                };
                 cache
                     .lock()
                     .expect("snapshot cache lock")
-                    .insert(n.to_owned(), (content_id, State::Ready(Arc::new(snapshot))));
+                    .insert(n.to_owned(), (CacheKey::Published(bytes.0), state));
             }
-            Ok(())
+            Ok(failed)
         }
         Err(e @ (Error::Denied(_) | Error::Conflict(_) | Error::DepthExceeded { .. })) => Err(e),
         Err(Error::OverBudget { .. }) => Err(storage_full(n)),
         Err(_) => Err(Error::Endpoint(format!(
             "the stored state of index `{n}` could not be written; check its state mount"
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn the_documented_768_dimensional_edge_includes_list_bytes() {
+        let declaration = Declaration::parse(
+            "a",
+            br#"@prefix v: <https://ikigai-rs.dev/ns/vector#> .
+            <> v:model "m"; v:dimensions 768."#,
+        )
+        .unwrap();
+        let mut snapshot = Snapshot::empty(&declaration);
+        snapshot.digest = Some("sha256:example".into());
+        for i in 0..4995 {
+            let hash = format!("{i:064x}");
+            let name = format!("urn:example:passage:{i:020}");
+            assert_eq!(name.len(), 40);
+            snapshot.members.insert(name, hash.clone());
+            snapshot.sizes.insert(hash, snapshot.reservation());
+        }
+        snapshot.check_room(None).unwrap();
+        let list_bytes = VERSION.len() + 65 + serde_json::to_vec(&snapshot).unwrap().len();
+        snapshot.check_stored_size(list_bytes).unwrap();
+
+        // The previous README promised 5,041 at this dimension by omitting list bytes.
+        for i in 4995..5041 {
+            let hash = format!("{i:064x}");
+            snapshot
+                .members
+                .insert(format!("urn:example:passage:{i:020}"), hash.clone());
+            snapshot.sizes.insert(hash, snapshot.reservation());
+        }
+        let list_bytes = VERSION.len() + 65 + serde_json::to_vec(&snapshot).unwrap().len();
+        assert!(snapshot.check_stored_size(0).is_ok());
+        assert!(snapshot.check_stored_size(list_bytes).is_err());
+    }
+
+    #[test]
+    fn collection_decodes_only_when_the_list_content_id_changes() {
+        let mut check = CollectionCheck::default();
+        let decodes = Cell::new(0);
+        let decode_list = |_: &[u8]| {
+            decodes.set(decodes.get() + 1);
+            Some(State::Retired)
+        };
+        let entry = ("digest".into(), "hash".into());
+        let first = Representation::new(ikigai_core::ReprType::new("text/plain"), vec![1]);
+        let second = Representation::new(ikigai_core::ReprType::new("text/plain"), vec![2]);
+        for current in [&first, &first, &first, &second, &second] {
+            assert!(check.allows(current, &entry, decode_list));
+        }
+        assert_eq!(decodes.get(), 2);
     }
 }
