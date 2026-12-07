@@ -141,18 +141,22 @@ Normal reads ignore unreferenced entries. An add of the same text may reuse one 
 replace it if unreadable. A rebuild also replaces an unreadable entry that its new list needs.
 Unreferenced entries do not count toward the active index's size limit.
 
-Before each delete, collection checks the current member list's content ID and only decodes
-the list when that ID changes. An uncacheable mount still serves one Source per delete, since
-the file contract has no content-ID-only read. A list can still be published between the check
-and the delete, or a writer can reuse an entry before publishing its list. The mount does not
-coordinate those operations atomically.
+After publishing, collection reads and decodes the current list once if there are candidates
+to remove. This adds at most one Source with an 8 MiB kernel byte budget, regardless of the
+number of deletes. If the list cannot be read or decoded, nothing in that batch is deleted.
+Collection never deletes an entry named by the list it just read. A concurrent writer can
+publish a different list any time from that read through the last Delete in the batch.
+Collection can also race a writer that reuses an entry before publishing its list. The mount
+does not coordinate those operations atomically. The next successful write to the same index
+in the same `Vectors` instance retries unsuccessful removals against a fresh list. Those retry
+names are held in memory, not on the mount.
 
 Each file starts with its format version on the first line, a SHA-256 checksum on the second,
 and a JSON body. The version 1 member list records names, text hashes, model settings and digest;
 each version 1 embedding records its index, digest, text hash and normalized vector. Neither
 contains passage or query text. The module bounds the active index to 64 MiB (67,108,864 bytes),
 including the encoded member list and each referenced entry once. The same stored bytes count
-on write and after restart. Before embedding an add, the room check reserves
+on write and after restart, where the combined total is checked as entries load. Before embedding an add, the room check reserves
 `16 × dimensions + 1,024` bytes for a new entry, which is also its maximum encoded size. The
 member list is limited to 8 MiB (8,388,608 bytes) so a file mount can reread it for a conditional
 write.
@@ -161,7 +165,7 @@ The conservative counts below assume distinct text, passage names of at most 40 
 120 bytes per list row, and 4,096 bytes of list overhead. Smaller vectors or shared text can fit
 more members. These counts include the member list and hold after a restart.
 
-| Dimensions | Members guaranteed |
+| Dimensions | Members that fit at the largest entry size |
 |---|---|
 | 384 | 9,207 |
 | 768 | 4,995 |
@@ -169,29 +173,34 @@ more members. These counts include the member list and hold after a restart.
 | 1,536 | 2,609 |
 | 3,072 | 1,334 |
 
-Over real `ikigai-fs` (`tests/fs_mount.rs`), each add still rewrites the member list, but an
-unchanged list reuses the in-memory snapshot regardless of the mount's media type. The old
-cache key assumed bare `text/plain`, so the `.v1` grammar's answer forced every prior embedding
-to be read again. In a debug run on macOS arm64 with rustc 1.100.1 and write preflight enabled,
-5,000 adds took 255.51 s, the first nearest after a restart took 7.51 s with zero model calls,
-one delete took 88.11 ms, and rebuilding 4,999 members took 101.75 s. The member list was
-475,194 bytes and all files totaled 48,750,194 bytes. CI runs the filesystem test with 200
-members. Run `cargo test --test fs_mount -- --ignored --nocapture` to measure 5,000 (set
-`VECTOR_FS_MEMBERS` for another count).
+Over real `ikigai-fs` (`tests/fs_mount.rs`), an unchanged list reuses the in-memory snapshot
+regardless of the mount's media type, so regular adds do not reread the earlier embeddings.
+Each add still grows with the member list it reads and rewrites. In the 5,000-member,
+768-dimensional filesystem run on macOS arm64 (debug, rustc 1.100.1), the add at 100 members
+took about 11 ms and the add at 2,000 took about 40 ms. These are individual measurements, not
+latency bounds. CI runs the filesystem test with 200 such members and a 1,000-member collection
+test. Run `cargo test --test fs_mount -- --ignored --nocapture` to time all 5,000 adds, a restart,
+a delete and both kinds of rebuild. Set `VECTOR_FS_MEMBERS` for another count.
 
 Before embedding, a persisted add or rebuild checks the passage inputs, the known size limits,
-the digest mount, and write admission on the exact state and stored-embedding targets. The
-module checks Sink through a conditional comparison that cannot change the target's bytes.
-This catches missing grants and other early refusals, but does not reserve future capacity or
-guarantee publication. A mount may still fail later, for example when the actual bytes exceed
-its quota or a concurrent commit wins.
+the digest mount, and write admission on the exact state and stored-embedding targets. Add
+checks room after reading any stored entries it needs and reading the passage. Rebuild reads
+each passage twice, first to check the entry targets by text hash and then to embed without
+retaining the whole corpus. It refuses if the text changed between reads.
+
+A write check sends a conditional Sink without content. The mount must check write authority
+on the exact path before asking for the body, reject an absent body rather than write an empty
+file, and honor conditions on real writes. A missing body, a comparison conflict or a missing
+conditional target means the check did not write anything. The check catches missing grants
+and other early refusals, but it cannot exercise checks that need the actual body, reserve
+capacity, or guarantee that a later publication wins.
 
 An unreadable file refuses reads, never silently becomes an empty index. A recognized file header
 with an unsupported version names that version and the supported version. Rebuilding with an intact
 member list keeps the members and replaces their vectors, including corrupt embedding files.
 Rebuilding from a corrupt, oversized, or unsupported member list that the mount can return
-starts an empty list, since its members cannot be trusted. Re-add them from the corpus. If the mount cannot return a
-file at all, repair the mount before rebuilding.
+discards that list and starts an empty one, since its members cannot be trusted. Re-add them
+from the corpus. If the mount cannot return a file at all, repair the mount before rebuilding.
 
 ## Caching: take nearest's names as a value
 

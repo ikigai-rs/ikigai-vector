@@ -41,9 +41,10 @@ backend or the embedding model.
 
 ### Index: `urn:vector:index:name:{n}`
 
-The vectors of a set of passages, held by the declared backend. It is an ATOM only because a
-backend is stateful. It is a **cache**, never a source of truth: its inputs are the declaration,
-the member list and the embeddings, and `sink` with no body rebuilds it from them.
+The vectors of a set of passages. The declared backend serves queries. An opted-in flat index
+also stores its member list and embeddings through the host's kernel mounts. Other indexes keep
+them in memory. The index is an ATOM because its state changes, and a **cache**, never a source of
+truth. A bodyless `sink` rebuilds its vectors from the declaration and the member passages.
 
 `source` answers a description, never vectors: the backend, the model and its digest, the
 dimensions, the member count, whether it is exact, and the digest of the member list it was built

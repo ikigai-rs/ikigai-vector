@@ -85,8 +85,8 @@ pub(crate) fn retry_read(n: &str) -> Error {
 }
 
 fn retryable_read(error: &Error) -> bool {
-    // ikigai-fs signals an unstable file with Conflict during streaming, or this
-    // Endpoint error when the name changed between walking it and opening it.
+    // ikigai-fs returns typed Conflict during streaming, but 0.7.0 src/lib.rs:2720
+    // uses an untyped Endpoint error when the path changes during the filesystem walk.
     matches!(error, Error::Conflict(_) | Error::Unavailable(_))
         || matches!(error, Error::Endpoint(why) if why.ends_with(" changed on disk while the request was being served; retry"))
 }
@@ -119,22 +119,22 @@ fn write_error(n: &str, error: Error) -> Error {
     }
 }
 
-/// Ask the mount to judge Sink on the exact target before calling the model. The token
-/// describes the bytes in the request, not anything this module writes as persisted state.
-/// A compliant mount either refuses the comparison or rewrites only identical bytes.
+/// Ask the mount to admit a conditional Sink on the exact target. No content is
+/// supplied: even a mount that ignores the condition must not have bytes to write.
 async fn check_sink(inv: &Invocation<'_>, n: &str, target: ikigai_core::Iri) -> Result<()> {
-    const PROBE: &[u8] = b"ikigai-vector write check\n";
     let token = Representation::new(
         ikigai_core::ReprType::new("application/octet-stream"),
-        PROBE.to_vec(),
+        Vec::new(),
     )
     .content_id();
     let request = Request::new(Verb::Sink, target)
-        .with_arg("content", ArgRef::Inline(PROBE.to_vec()))
         .with_arg("if-match", ArgRef::Inline(token.to_string().into_bytes()));
     match inv.issue(request).await {
-        Ok(_) | Err(Error::Conflict(_)) => Ok(()),
+        Err(Error::MissingArgument(name)) if name == "content" => Ok(()),
+        Err(Error::Conflict(_) | Error::NotFound(_)) => Ok(()),
         Err(error) => Err(write_error(n, error)),
+        // A mount must reject a missing body, not treat it as empty content.
+        Ok(_) => Err(write_error(n, Error::MissingArgument("content".into()))),
     }
 }
 
@@ -597,65 +597,44 @@ fn entries(snapshot: Option<&Snapshot>) -> EntryNames {
         .unwrap_or_default()
 }
 
-#[derive(Default)]
-struct CollectionCheck {
-    last: Option<(ContentId, Option<EntryNames>)>,
-}
-
-impl CollectionCheck {
-    fn may_delete(
-        &mut self,
-        current: &Representation,
-        entry: &(String, String),
-        decode_list: impl FnOnce(&[u8]) -> Option<State>,
-    ) -> Option<bool> {
-        let id = current.content_id();
-        if self.last.as_ref().is_none_or(|(held, _)| *held != id) {
-            let named = match decode_list(&current.bytes) {
-                Some(State::Ready(snapshot)) => Some(entries(Some(&snapshot))),
-                Some(State::Retired) => Some(BTreeSet::new()),
-                _ => None,
-            };
-            self.last = Some((id, named));
-        }
-        self.last
-            .as_ref()
-            .and_then(|(_, named)| named.as_ref())
-            .map(|named| !named.contains(entry))
+/// Share one fresh member-list observation across the batch. Never delete any entry
+/// named by that observation. A publisher can still race this batch after the read.
+async fn collect(inv: &Invocation<'_>, n: &str, candidates: EntryNames) -> EntryNames {
+    if candidates.is_empty() {
+        return candidates;
     }
-}
-
-/// Consult the current list before each delete, decoding it only on a changed content ID.
-/// A concurrent publication can still land between the check and the delete.
-async fn collect(
-    inv: &Invocation<'_>,
-    n: &str,
-    before: &Stored,
-    after: Option<&Snapshot>,
-) -> usize {
-    let Stored::File(_, State::Ready(old)) = before else {
-        return 0;
-    };
-    let kept = entries(after);
-    let mut check = CollectionCheck::default();
-    let mut failed = 0;
-    for entry in entries(Some(old)).difference(&kept) {
-        let result = async {
-            let list = iri(&format!("{STATE_PREFIX}{n}")).ok()?;
-            let current = inv.source(&list).await.ok()?;
-            if !check.may_delete(&current, entry, |bytes| decode(n, bytes))? {
-                // The current list names the entry, so it should stay.
-                return Some(());
-            }
-            let target = embedding_target(n, &entry.0, &entry.1).ok()?;
-            match inv.issue(Request::new(Verb::Delete, target)).await {
-                Ok(_) | Err(Error::NotFound(_)) => Some(()),
-                Err(_) => None,
-            }
+    let named = async {
+        let list = iri(&format!("{STATE_PREFIX}{n}")).ok()?;
+        let current = inv
+            .with_memory_limit(MAX_MEMBER_LIST_BYTES as u64)
+            .with_retries(0)
+            .source(&list)
+            .await
+            .ok()?;
+        if current.bytes.len() > MAX_MEMBER_LIST_BYTES {
+            return None;
         }
-        .await;
-        if result.is_none() {
-            failed += 1;
+        match decode(n, &current.bytes)? {
+            State::Ready(snapshot) => Some(entries(Some(&snapshot))),
+            State::Retired => Some(EntryNames::new()),
+            _ => None,
+        }
+    }
+    .await;
+    let Some(named) = named else {
+        return candidates;
+    };
+    let mut failed = EntryNames::new();
+    for entry in candidates {
+        if named.contains(&entry) {
+            continue;
+        }
+        let result = match embedding_target(n, &entry.0, &entry.1) {
+            Ok(target) => inv.issue(Request::new(Verb::Delete, target)).await,
+            Err(error) => Err(error),
+        };
+        if !matches!(result, Ok(_) | Err(Error::NotFound(_))) {
+            failed.insert(entry);
         }
     }
     failed
@@ -761,7 +740,12 @@ pub(crate) enum CacheKey {
     Published(Vec<u8>),
 }
 
-pub(crate) type Cache = std::sync::Mutex<BTreeMap<String, (CacheKey, State)>>;
+#[derive(Default)]
+pub(crate) struct Cache {
+    pub(crate) lists: std::sync::Mutex<BTreeMap<String, (CacheKey, State)>>,
+    // Keep retries independent from the decoded-list cache, which any read may replace.
+    collection_retries: std::sync::Mutex<BTreeMap<String, EntryNames>>,
+}
 
 pub(crate) async fn load(inv: &Invocation<'_>, cache: &Cache, n: &str) -> Result<Stored> {
     let target = iri(&format!("{STATE_PREFIX}{n}"))?;
@@ -787,7 +771,7 @@ pub(crate) async fn load(inv: &Invocation<'_>, cache: &Cache, n: &str) -> Result
     if repr.bytes.len() > MAX_MEMBER_LIST_BYTES {
         return Ok(Stored::File(id, State::OversizeMembers));
     }
-    if let Some((held, snapshot)) = cache.lock().expect("snapshot cache lock").get_mut(n) {
+    if let Some((held, snapshot)) = cache.lists.lock().expect("snapshot cache lock").get_mut(n) {
         let matches = match held {
             CacheKey::Read(held) => *held == id,
             CacheKey::Published(bytes) => bytes == &repr.bytes,
@@ -799,6 +783,7 @@ pub(crate) async fn load(inv: &Invocation<'_>, cache: &Cache, n: &str) -> Result
     }
     let snapshot = decode(n, &repr.bytes).unwrap_or(State::Corrupt);
     cache
+        .lists
         .lock()
         .expect("snapshot cache lock")
         .insert(n.to_string(), (CacheKey::Read(id), snapshot.clone()));
@@ -836,8 +821,34 @@ pub(crate) async fn save(
     };
     match inv.issue(request).await {
         Ok(_) => {
-            let failed = collect(inv, n, stored, snapshot.as_deref()).await;
+            let mut candidates = cache
+                .and_then(|cache| {
+                    cache
+                        .collection_retries
+                        .lock()
+                        .expect("collection retry lock")
+                        .remove(n)
+                })
+                .unwrap_or_default();
+            if let Stored::File(_, State::Ready(old)) = stored {
+                candidates.extend(
+                    entries(Some(old))
+                        .difference(&entries(snapshot.as_deref()))
+                        .cloned(),
+                );
+            }
+            let failed = collect(inv, n, candidates).await;
+            let failed_count = failed.len();
             if let Some(cache) = cache {
+                if !failed.is_empty() {
+                    cache
+                        .collection_retries
+                        .lock()
+                        .expect("collection retry lock")
+                        .entry(n.to_owned())
+                        .or_default()
+                        .extend(failed);
+                }
                 let state = if let Some(snapshot) = snapshot {
                     let mut snapshot = snapshot.clone();
                     snapshot.dirty.clear();
@@ -846,11 +857,12 @@ pub(crate) async fn save(
                     State::Retired
                 };
                 cache
+                    .lists
                     .lock()
                     .expect("snapshot cache lock")
                     .insert(n.to_owned(), (CacheKey::Published(bytes.0), state));
             }
-            Ok(failed)
+            Ok(failed_count)
         }
         Err(error) => Err(write_error(n, error)),
     }
@@ -859,7 +871,6 @@ pub(crate) async fn save(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::cell::Cell;
 
     fn small_snapshot() -> Snapshot {
         Snapshot::empty(
@@ -949,6 +960,110 @@ mod tests {
     }
 
     #[test]
+    fn rebuilt_entries_record_their_exact_encoded_size() {
+        let mut snapshot = small_snapshot();
+        let hash = "0".repeat(64);
+        let vector = vec![1.0];
+        let expected = embedding_bytes("a", "digest", &hash, &vector)
+            .unwrap()
+            .len();
+        snapshot
+            .insert_rebuilt("urn:example:new", "digest", hash.clone(), vector)
+            .unwrap();
+        assert_eq!(snapshot.sizes.get(&hash), Some(&expected));
+    }
+
+    #[test]
+    fn rebuild_refuses_an_oversized_entry_before_inserting_it() {
+        let mut snapshot = small_snapshot();
+        let error = snapshot
+            .insert_rebuilt("urn:example:new", "digest", "0".repeat(64), vec![0.1; 1024])
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("exceeds 67108864 bytes"),
+            "{error}"
+        );
+        assert!(snapshot.members.is_empty());
+    }
+
+    struct ExistingEntry(Representation);
+
+    #[async_trait::async_trait]
+    impl ikigai_core::Issuer for ExistingEntry {
+        async fn issue(
+            &self,
+            request: Request,
+            _: &ikigai_core::Capability,
+        ) -> Result<Representation> {
+            assert!(request.target.as_str().starts_with(STORED_EMBEDDING_PREFIX));
+            match request.verb {
+                Verb::Sink => Err(Error::Conflict("the entry already exists".into())),
+                Verb::Source => Ok(self.0.clone()),
+                other => panic!("unexpected verb: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn reused_entries_record_the_size_that_will_be_read_back() {
+        let mut snapshot = small_snapshot();
+        snapshot.digest = Some("digest".into());
+        let hash = "0".repeat(64);
+        snapshot
+            .insert("urn:example:new", hash.clone(), vec![1.0])
+            .unwrap();
+        let stored_bytes = embedding_bytes("a", "digest", &hash, &[-1.0]).unwrap();
+        let expected = stored_bytes.len();
+        let issuer = ExistingEntry(Representation::new(
+            ikigai_core::ReprType::new("text/plain"),
+            stored_bytes,
+        ));
+        let request = Request::new(Verb::Sink, iri("urn:vector:index:name:a").unwrap());
+        let bindings = ikigai_core::Bindings::default();
+        let cap = ikigai_core::Capability::root();
+        let inv = Invocation::with_issuer(&request, &bindings, &cap, &issuer);
+        futures::executor::block_on(save_embeddings(
+            &inv,
+            &mut snapshot,
+            false,
+            &Stored::Missing,
+        ))
+        .unwrap();
+        assert_eq!(snapshot.embeddings[&hash].as_slice(), &[-1.0]);
+        assert_eq!(snapshot.sizes[&hash], expected);
+    }
+
+    #[test]
+    fn publication_counts_the_encoded_list_and_entries_before_sinking_the_list() {
+        let mut snapshot = small_snapshot();
+        snapshot.digest = Some("digest".into());
+        let hash = "0".repeat(64);
+        snapshot
+            .members
+            .insert("urn:example:held".into(), hash.clone());
+        // Entry bytes fit on their own. Inject the already-accounted size, without
+        // allocating it, to check the independent size gate at publication.
+        snapshot.sizes.insert(hash, MAX_STATE_BYTES - 1);
+        let request = Request::new(Verb::Sink, iri("urn:vector:index:name:a").unwrap());
+        let bindings = ikigai_core::Bindings::default();
+        let cap = ikigai_core::Capability::root();
+        let inv = Invocation::detached(&request, &bindings, &cap);
+        let error = futures::executor::block_on(save(
+            &inv,
+            "a",
+            &Stored::Missing,
+            Some(&mut snapshot),
+            None,
+            false,
+        ))
+        .unwrap_err();
+        assert!(
+            error.to_string().contains("exceeds 67108864 bytes"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn rebuild_counts_encoded_entries_before_sinking_any() {
         let mut snapshot = small_snapshot();
         let hash = "0".repeat(64);
@@ -1026,22 +1141,5 @@ mod tests {
         let list_bytes = VERSION.len() + 65 + serde_json::to_vec(&snapshot).unwrap().len();
         assert!(snapshot.check_stored_size(0).is_ok());
         assert!(snapshot.check_stored_size(list_bytes).is_err());
-    }
-
-    #[test]
-    fn collection_decodes_only_when_the_list_content_id_changes() {
-        let mut check = CollectionCheck::default();
-        let decodes = Cell::new(0);
-        let decode_list = |_: &[u8]| {
-            decodes.set(decodes.get() + 1);
-            Some(State::Retired)
-        };
-        let entry = ("digest".into(), "hash".into());
-        let first = Representation::new(ikigai_core::ReprType::new("text/plain"), vec![1]);
-        let second = Representation::new(ikigai_core::ReprType::new("text/plain"), vec![2]);
-        for current in [&first, &first, &first, &second, &second] {
-            assert_eq!(check.may_delete(current, &entry, decode_list), Some(true));
-        }
-        assert_eq!(decodes.get(), 2);
     }
 }

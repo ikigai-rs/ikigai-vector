@@ -7,7 +7,9 @@
   `STATE_TEMPLATE`, `STORED_EMBEDDING_TEMPLATE` and `MODEL_DIGEST_TEMPLATE` kernel mounts.
   Files use format version 1. No earlier release wrote persisted state, so there is no older
   format to migrate.
-- Plain text and Turtle index descriptions say whether the index is persisted.
+- Plain text and Turtle index descriptions say whether the index is persisted. The Turtle
+  face uses the new `vector:persisted` term. Hosts that deploy the vocabulary must update it
+  to match version 0.1.2.
 - After publishing a member list, the module attempts to delete the stored embeddings it no
   longer names and reports unsuccessful removals. Readers retry a missing listed entry or a
   transient read conflict once.

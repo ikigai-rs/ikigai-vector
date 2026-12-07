@@ -309,11 +309,10 @@ fn a_truncated_state_file_over_ikigai_fs_refuses_and_names_the_rebuild() {
 }
 
 /// 5,000 passages of 768 dimensions over the real file module, with a restart, a delete and a
-/// rebuild. Ignored by default: every add rewrites and syncs the member list, and a debug build
-/// on macOS added about 1,000 members in six and a half minutes, too long for CI. Run it with
-/// `cargo test --test fs_mount -- --ignored --nocapture`.
+/// same-digest and digest-changing rebuilds. Ignored by default because it rewrites and syncs
+/// the member list on every add. Run it with `cargo test --test fs_mount -- --ignored --nocapture`.
 #[test]
-#[ignore = "about half an hour or more over a real file system; run with --ignored"]
+#[ignore = "large filesystem timing run; run with --ignored"]
 fn five_thousand_768_dimensional_members_over_ikigai_fs() {
     many_768_dimensional_members_over_ikigai_fs(
         std::env::var("VECTOR_FS_MEMBERS")
@@ -338,7 +337,11 @@ fn many_768_dimensional_members_over_ikigai_fs(count: usize) {
     for i in 0..count {
         let id = format!("p{i:04}");
         first.put_passage(&id, &format!("vec768:{i}"));
+        let add_started = Instant::now();
         first.add("a", &id, &fs_writer("a")).unwrap();
+        if matches!(i + 1, 100 | 2000) {
+            eprintln!("add at {} members: {:?}", i + 1, add_started.elapsed());
+        }
     }
     let adds = started.elapsed();
     let state = std::fs::metadata(dir.join("state/a.v1")).unwrap().len();
@@ -381,6 +384,22 @@ fn many_768_dimensional_members_over_ikigai_fs(count: usize) {
          all files {stored} bytes; first nearest after restart {first_nearest:?}; \
          delete {delete:?}; rebuild {rebuild:?}"
     );
+    if count >= 5000 {
+        after_delete.put_passage("p0000", "vec768:0");
+        after_delete.add("a", "p0000", &fs_writer("a")).unwrap();
+        after_delete.set_digest(OTHER_DIGEST);
+        let started = Instant::now();
+        let answer = after_delete.rebuild("a", &fs_writer("a")).unwrap();
+        let elapsed = started.elapsed();
+        let leftovers = files_under(&dir.join("embedding/a"))
+            .into_iter()
+            .filter(|path| !path.parent().unwrap().ends_with(digest_hex(OTHER_DIGEST)))
+            .count();
+        eprintln!("digest-change rebuild: {count} members, {leftovers} leftovers, {elapsed:?}");
+        assert!(!answer.contains("could not be removed"), "{answer}");
+        assert_eq!(leftovers, 0);
+        assert_eq!(files_under(&dir.join("embedding/a")).len(), count);
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -402,4 +421,32 @@ fn missing_filesystem_write_grants_refuse_before_embedding() {
     }
     assert!(files_under(&dir).is_empty());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn collection_leaves_no_old_entries_after_a_thousand_member_digest_change_and_deletes() {
+    let dir = root("collection-at-scale");
+    let first = host(&dir);
+    for i in 0..1000 {
+        let id = format!("p{i:04}");
+        first.put_passage(&id, &format!("vec:1,{i},0,0"));
+        first.add("a", &id, &fs_writer("a")).unwrap();
+    }
+    first.set_digest(OTHER_DIGEST);
+    let answer = first.rebuild("a", &fs_writer("a")).unwrap();
+    assert!(!answer.contains("could not be removed"), "{answer}");
+    assert_eq!(files_under(&dir.join("embedding")).len(), 1000);
+    assert!(files_under(&dir.join("embedding/a").join(digest_hex(DIGEST))).is_empty());
+    for i in 0..1000 {
+        let answer = first
+            .remove("a", &format!("p{i:04}"), &fs_writer("a"))
+            .unwrap();
+        assert!(!answer.contains("could not be removed"), "{answer}");
+    }
+    assert!(files_under(&dir.join("embedding")).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn digest_hex(digest: &str) -> String {
+    digest.bytes().map(|byte| format!("{byte:02x}")).collect()
 }

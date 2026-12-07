@@ -25,6 +25,8 @@ struct Mount {
     fail_before_publish: Arc<AtomicBool>,
     fail_member_list: Arc<AtomicBool>,
     fail_read: Arc<AtomicBool>,
+    ignore_state_if_match: Arc<AtomicBool>,
+    missing_if_match_is_not_found: bool,
     retry_list_reads: Arc<Mutex<usize>>,
     retry_reads: Arc<Mutex<usize>>,
     fail_delete: Arc<AtomicBool>,
@@ -100,10 +102,18 @@ impl Mount {
                         detail: "mount quota".into(),
                     });
                 }
+                if mount.missing_if_match_is_not_found
+                    && !files.contains_key(n)
+                    && inv.request.args.contains_key("if-match")
+                {
+                    return Err(Error::NotFound(n.to_owned()));
+                }
                 let bytes = inv.inline_arg("content")?.to_vec();
                 let matches = match files.get(n) {
                     Some(current) => {
-                        inv.inline_str("if-match").ok() == Some(&current.content_id().to_string())
+                        mount.ignore_state_if_match.load(Ordering::SeqCst)
+                            || inv.inline_str("if-match").ok()
+                                == Some(&current.content_id().to_string())
                     }
                     None => inv.inline_str("if-none-match").ok() == Some("*"),
                 };
@@ -178,6 +188,12 @@ impl Mount {
                     == inv.bindings.get("h")
                 {
                     return Err(Error::Denied("the caller cannot sink this entry".into()));
+                }
+                if embedding_mount.missing_if_match_is_not_found
+                    && !entries.contains_key(&key)
+                    && inv.request.args.contains_key("if-match")
+                {
+                    return Err(Error::NotFound(key));
                 }
                 if let Some(existing) = entries.get(&key) {
                     if inv.inline_str("if-match").ok() != Some(&existing.content_id().to_string()) {
@@ -1012,6 +1028,42 @@ fn a_failed_collection_delete_is_reported_without_failing_the_write() {
 }
 
 #[test]
+fn a_later_write_on_the_same_index_retries_failed_collection() {
+    let mount = Mount::default();
+    let host = mount.host();
+    host.put_passage("p1", P1);
+    host.put_passage("p2", P2);
+    host.add("a", "p1", &writer("a")).unwrap();
+    mount.fail_delete.store(true, Ordering::SeqCst);
+    let answer = host.remove("a", "p1", &writer("a")).unwrap();
+    assert!(answer.ends_with("1 stored entry could not be removed\n"));
+
+    mount.fail_delete.store(false, Ordering::SeqCst);
+    host.add("b", "p2", &writer("b")).unwrap();
+    assert_eq!(mount.embeddings.lock().unwrap().len(), 2);
+    let answer = host.add("a", "p2", &writer("a")).unwrap();
+    assert!(!answer.contains("could not be removed"), "{answer}");
+    assert_eq!(mount.embeddings.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn retrying_collection_keeps_a_relisted_entry() {
+    let mount = Mount::default();
+    let host = mount.host();
+    host.put_passage("p1", P1);
+    host.add("a", "p1", &writer("a")).unwrap();
+    mount.fail_delete.store(true, Ordering::SeqCst);
+    let answer = host.remove("a", "p1", &writer("a")).unwrap();
+    assert!(answer.ends_with("1 stored entry could not be removed\n"));
+
+    mount.fail_delete.store(false, Ordering::SeqCst);
+    let answer = host.add("a", "p1", &writer("a")).unwrap();
+    assert!(!answer.contains("could not be removed"), "{answer}");
+    assert_eq!(mount.embeddings.lock().unwrap().len(), 1);
+    assert_eq!(exists(&mount.host(), "a", "p1").unwrap(), "true");
+}
+
+#[test]
 fn retryable_member_list_reads_retry_once_without_rebuild_advice() {
     let mount = Mount::default();
     let host = mount.host();
@@ -1245,6 +1297,52 @@ fn persisted_add_hydrates_old_entries_before_publishing_new_members() {
 }
 
 #[test]
+fn restart_reads_4995_members_at_the_largest_768_dimensional_entry_size() {
+    use serde_json::json;
+
+    let mount = Mount::default();
+    let digest_hex: String = DIGEST.bytes().map(|b| format!("{b:02x}")).collect();
+    let header = "ikigai-vector-embedding 1";
+    let entry_size = 16 * 768 + 1024;
+    let mut vector = vec![0; 768];
+    vector[0] = 1;
+    let mut members = BTreeMap::new();
+    {
+        let mut entries = mount.embeddings.lock().unwrap();
+        for i in 0..4995 {
+            let hash = format!("{i:064x}");
+            let mut body = serde_json::to_vec(&json!({
+                "index": "a", "digest": DIGEST, "hash": hash, "vector": vector
+            }))
+            .unwrap();
+            body.resize(entry_size - header.len() - 66, b' ');
+            let bytes = versioned_body(header, &body);
+            assert_eq!(bytes.len(), entry_size);
+            entries.insert(format!("a:{digest_hex}:{hash}"), file(bytes));
+            let name = format!("urn:example:passage:{i:020}");
+            assert_eq!(name.len(), 40);
+            members.insert(name, hash);
+        }
+    }
+    mount.replace(
+        "a",
+        versioned_json(
+            "ikigai-vector-state 1",
+            &json!({
+                "index": "a", "model": "m", "provider": null, "dimensions": 768,
+                "max_k": 5, "digest": DIGEST, "members": members
+            }),
+        ),
+    );
+    let restart = mount.host();
+    assert!(describe(&restart, "a")
+        .unwrap()
+        .contains("\n4995 members\n"));
+    assert_eq!(mount.entry_reads.load(Ordering::SeqCst), 4995);
+    assert_eq!(restart.embeds.load(Ordering::SeqCst), 0);
+}
+
+#[test]
 fn restart_bounds_the_combined_bytes_of_list_and_entries() {
     use serde_json::json;
     let mount = Mount::default();
@@ -1314,6 +1412,62 @@ fn rebuild_checks_member_list_room_before_reading_passages() {
     );
     assert_eq!(host.embeds.load(Ordering::SeqCst), 0);
     assert_eq!(mount.written.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_write_check_never_changes_state_even_when_the_mount_ignores_if_match() {
+    let mount = Mount::default();
+    let host = mount.host();
+    host.put_passage("p1", P1);
+    host.add("a", "p1", &writer("a")).unwrap();
+    let original = mount.bytes("a");
+    let restart = mount.host();
+    restart.put_passage("p1", P1);
+    // Refuse the entry check, so the request stops after the state check.
+    *mount.deny_entry_hash.lock().unwrap() = mount
+        .embeddings
+        .lock()
+        .unwrap()
+        .keys()
+        .next()
+        .map(|name| name.rsplit(':').next().unwrap().to_owned());
+    mount.ignore_state_if_match.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        restart.add("a", "p1", &writer("a")),
+        Err(Error::Denied(_))
+    ));
+    assert_eq!(mount.bytes("a"), original);
+    assert_eq!(restart.embeds.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_first_add_accepts_not_found_from_a_conditional_write_check() {
+    let mount = Mount {
+        missing_if_match_is_not_found: true,
+        ..Mount::default()
+    };
+    let host = mount.host();
+    host.put_passage("p1", P1);
+    host.add("a", "p1", &writer("a")).unwrap();
+    assert_eq!(exists(&mount.host(), "a", "p1").unwrap(), "true");
+}
+
+#[test]
+fn a_rebuild_checks_the_state_sink_before_embedding() {
+    let mount = Mount::default();
+    let host = mount.host();
+    host.put_passage("p1", P1);
+    host.add("a", "p1", &writer("a")).unwrap();
+    let original = mount.bytes("a");
+    let restart = mount.host();
+    restart.put_passage("p1", P1);
+    mount.write_unavailable.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        restart.rebuild("a", &writer("a")),
+        Err(Error::Unavailable(_))
+    ));
+    assert_eq!(restart.embeds.load(Ordering::SeqCst), 0);
+    assert_eq!(mount.bytes("a"), original);
 }
 
 #[test]
@@ -1526,7 +1680,7 @@ fn a_temporarily_unavailable_write_mount_says_to_retry_before_embedding() {
 
 #[test]
 fn collection_counts_member_list_reads_on_cached_and_uncached_mounts() {
-    for (uncacheable, expected_reads) in [(false, 2), (true, 4)] {
+    for uncacheable in [false, true] {
         let mount = Mount {
             typed_state: uncacheable,
             ..Mount::default()
@@ -1544,9 +1698,8 @@ fn collection_counts_member_list_reads_on_cached_and_uncached_mounts() {
         }
         mount.reads.lock().unwrap().clear();
         restart.rebuild("a", &writer("a")).unwrap();
-        // One Source for the previous list, then one mount observation for each delete
-        // unless the kernel can reuse the cacheable answer. Only changed IDs are decoded.
-        assert_eq!(mount.reads.lock().unwrap().len(), expected_reads);
+        // One Source before publication, then one for the whole collection batch.
+        assert_eq!(mount.reads.lock().unwrap().as_slice(), ["a", "a"]);
         assert_eq!(mount.embeddings.lock().unwrap().len(), 3);
     }
 }

@@ -253,7 +253,7 @@ impl Vectors {
                     .snapshots
                     .as_ref()
                     .filter(|_| kind != FLAT)
-                    .map(|_| Mutex::default()),
+                    .map(|_| persistence::Cache::default()),
                 built_in_flat: self.inner.built_in_flat && kind != FLAT,
             }),
         }
@@ -268,7 +268,7 @@ impl Vectors {
             inner: Arc::new(Inner {
                 backends: self.inner.backends.clone(),
                 indexes: Mutex::default(),
-                snapshots: self.inner.built_in_flat.then(Mutex::default),
+                snapshots: self.inner.built_in_flat.then(persistence::Cache::default),
                 built_in_flat: self.inner.built_in_flat,
             }),
         }
@@ -365,7 +365,7 @@ impl Inner {
             }
             let hydrated = Arc::new(hydrated);
             if let Some(cache) = &self.snapshots {
-                let mut cache = cache.lock().expect("snapshot cache lock");
+                let mut cache = cache.lists.lock().expect("snapshot cache lock");
                 if let Some((_, persistence::State::Ready(held))) = cache.get_mut(n) {
                     if Arc::ptr_eq(held, &snapshot) {
                         *held = hydrated.clone();
