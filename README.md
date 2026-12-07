@@ -152,7 +152,7 @@ publish a different list any time from that observation through the last Delete 
 when using the published list, that window starts at publication.
 Collection can also race a writer that reuses an entry before publishing its list. The mount
 does not coordinate those operations atomically. The next successful write to the same index
-in the same `Vectors` instance retries unsuccessful removals against a fresh list. Those retry
+in the same `Vectors` instance retries unsuccessful removals against its observed list. Those retry
 names are held in memory, not on the mount, and a restart forgets them. At most 32 names per
 index and instance are retained; excess failed candidates are left on the mount without a retry.
 
