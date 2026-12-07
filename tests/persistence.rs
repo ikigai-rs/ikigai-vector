@@ -1098,6 +1098,29 @@ fn retrying_collection_keeps_a_relisted_entry() {
 }
 
 #[test]
+fn collection_keeps_a_relisted_entry_when_using_the_published_list() {
+    let (mount, host) = collection_fixture();
+    mount.fail_delete.store(true, Ordering::SeqCst);
+    assert!(host
+        .remove("a", "p1", &writer("a"))
+        .unwrap()
+        .ends_with("1 stored entry could not be removed\n"));
+    mount.fail_delete.store(false, Ordering::SeqCst);
+    mount.collection_observed.lock().unwrap().clear();
+
+    let answer = futures::executor::block_on(host.kernel.issue_with_context(
+        member(Verb::Sink, "a", "p1"),
+        &writer("a"),
+        ikigai_core::IssueContext::new().with_memory_limit(1024 * 1024),
+    ))
+    .unwrap();
+    assert!(!text(&answer).contains("could not be removed"));
+    assert!(mount.collection_observed.lock().unwrap().is_empty());
+    assert_eq!(mount.embeddings.lock().unwrap().len(), 1);
+    assert_eq!(exists(&mount.host(), "a", "p1").unwrap(), "true");
+}
+
+#[test]
 fn retryable_member_list_reads_retry_once_without_rebuild_advice() {
     let mount = Mount::default();
     let host = mount.host();
@@ -1750,8 +1773,15 @@ fn collection_retries_are_bounded_and_notice_counts_all_waiting() {
         let answer = host.add("a", "p1", &writer("a")).unwrap();
         let count = i.min(32);
         let noun = if count == 1 { "entry" } else { "entries" };
+        let overflow = if i > 32 {
+            "; more entries remain on the mount without a retry"
+        } else {
+            ""
+        };
         assert!(
-            answer.ends_with(&format!("{count} stored {noun} could not be removed\n")),
+            answer.ends_with(&format!(
+                "{count} stored {noun} could not be removed{overflow}\n"
+            )),
             "{answer}"
         );
     }
@@ -1760,6 +1790,37 @@ fn collection_retries_are_bounded_and_notice_counts_all_waiting() {
     let answer = host.add("a", "p1", &writer("a")).unwrap();
     assert!(!answer.contains("could not be removed"), "{answer}");
     assert_eq!(mount.embeddings.lock().unwrap().len(), 9);
+}
+
+#[test]
+fn a_digest_rebuild_retries_the_first_32_failed_names_in_order() {
+    let mount = Mount::default();
+    let host = mount.host();
+    for i in 0..100 {
+        let id = format!("p{i:03}");
+        host.put_passage(&id, &format!("vec:1,{i},0,0"));
+        host.add("a", &id, &writer("a")).unwrap();
+    }
+    let old: Vec<_> = mount.embeddings.lock().unwrap().keys().cloned().collect();
+    assert_eq!(old.len(), 100);
+    mount.fail_delete.store(true, Ordering::SeqCst);
+    host.set_digest(OTHER_DIGEST);
+    let answer = host.rebuild("a", &writer("a")).unwrap();
+    assert!(answer.ends_with("32 stored entries could not be removed; more entries remain on the mount without a retry\n"), "{answer}");
+    assert_eq!(mount.embeddings.lock().unwrap().len(), 200);
+
+    mount.fail_delete.store(false, Ordering::SeqCst);
+    assert!(!host
+        .rebuild("a", &writer("a"))
+        .unwrap()
+        .contains("could not be removed"));
+    let entries = mount.embeddings.lock().unwrap();
+    assert_eq!(entries.len(), 168);
+    let remaining: Vec<_> = old
+        .iter()
+        .filter(|name| entries.contains_key(*name))
+        .collect();
+    assert_eq!(remaining, old[32..].iter().collect::<Vec<_>>());
 }
 
 fn collection_fixture() -> (Mount, Host) {

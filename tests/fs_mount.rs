@@ -564,6 +564,8 @@ fn refresh_with_charged_mount(count: usize, budget: Option<u64>) {
 #[test]
 fn restarted_reader_reuses_entries_after_concurrent_delete_under_tight_budget() {
     race_after_restart(100, Some(730_000));
+    // Even one full load plus the second list cannot fit as permanent draws.
+    race_after_restart(100, Some(725_000));
 }
 
 #[test]
@@ -592,7 +594,7 @@ fn nearest_with_budget(host: &Host, budget: Option<u64>) -> Result<String, Error
 fn race_after_restart(count: usize, budget: Option<u64>) {
     let started = Instant::now();
     let dir = root(&format!("read-race-{count}"));
-    seed_384(&dir, count);
+    let entry_dir = seed_384(&dir, count);
     let writer = host(&dir);
     declare_384(&writer);
     nearest_with_budget(&writer, None).unwrap();
@@ -614,6 +616,9 @@ fn race_after_restart(count: usize, budget: Option<u64>) {
         started.elapsed(),
         reads.load(Ordering::SeqCst)
     );
+    assert!(!entry_dir
+        .join(format!("{}.v1", fixture_hash(count - 1)))
+        .exists());
     assert!(result.unwrap().contains(&passage("p0000")));
     assert_eq!(reads.load(Ordering::SeqCst), count);
     assert_eq!(restart.embeds.load(Ordering::SeqCst), 0);
@@ -679,15 +684,31 @@ fn ikigai_fs_path_walk_retry_sentence_matches_the_compatibility_shim() {
         String::from_utf8_lossy(&output.stderr)
     );
     let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    let manifest = metadata["packages"]
+    let resolve = &metadata["resolve"];
+    let root = resolve["nodes"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|package| package["name"] == "ikigai-fs" && package["version"] == "0.7.0")
-        .unwrap()["manifest_path"]
-        .as_str()
+        .find(|node| node["id"] == resolve["root"])
         .unwrap();
+    let resolved = root["deps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|dep| dep["name"] == "ikigai_fs")
+        .expect("the test build resolves ikigai-fs");
+    let package = metadata["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|package| package["id"] == resolved["pkg"])
+        .unwrap();
+    let manifest = package["manifest_path"].as_str().unwrap();
     let source =
         std::fs::read_to_string(Path::new(manifest).parent().unwrap().join("src/lib.rs")).unwrap();
-    assert!(source.contains("`{iri}` changed on disk while the request was being served; retry"));
+    assert!(
+        source.contains("`{iri}` changed on disk while the request was being served; retry"),
+        "ikigai-fs {} changed its path-walk retry sentence; update retryable_read in src/persistence.rs and this test to match the mount's error",
+        package["version"]
+    );
 }

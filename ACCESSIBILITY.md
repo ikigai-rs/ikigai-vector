@@ -60,7 +60,8 @@ Every sentence below is pinned by its words in `tests/faces.rs` (refusals by aut
   (`tests/backend.rs` and `tests/faces.rs` check it).
 - **Persistence status** is stated in words on the plain text description and as a boolean
   `vector:persisted` statement on the Turtle face. A committed write adds a plain line saying
-  how many stored entries remain queued for removal in that instance and index, including earlier failed removals, with the singular or plural count. The queue holds at most 32 names per index; excess names are left on the mount.
+  how many stored entries remain queued for removal in that instance and index, including earlier failed removals, with the singular or plural count. The queue holds at most 32 names per index. When a write
+  exceeds that bound, the line says that more entries remain on the mount without a retry.
 - **Persistence refusals** name the index. Unreadable state says to rebuild. A recognized
   unsupported format names the stored file kind, its version and the supported version.
   Oversized state says the byte limit and how to replace it. An unavailable digest names its
@@ -69,7 +70,8 @@ Every sentence below is pinned by its words in `tests/faces.rs` (refusals by aut
   A temporary write mount outage says to retry. A model digest that changes after the write
   checks names both digests and says to sink again.
   An unavailable state mount says to repair the mount before rebuilding. A transient read
-  conflict says to retry without recommending a rebuild. A rebuild that discards an
+  conflict says to retry without recommending a rebuild. Byte-budget exhaustion says to ask
+  again. A missing stored embedding names its hash and says how to rebuild. A rebuild that discards an
   unreadable member list says to add its passages again. A digest over 127 bytes names the
   limit before embedding. A stale state names both digests and says to rebuild. An invalid
   provider name says to fix the index declaration before rebuilding it. If a passage changes
@@ -109,6 +111,7 @@ infer a conformance claim from a green build or from this file.
 | Persistence status and collection notices | Pass | `members_survive_a_restart`, `the_turtle_index_description_says_the_index_is_persisted`, `a_failed_collection_delete_is_reported_without_failing_the_write`, `a_rebuild_reports_multiple_failed_collection_deletes` in `tests/persistence.rs`, `collection_leaves_no_old_entries_after_a_thousand_member_digest_change_and_deletes` in `tests/fs_mount.rs`, and `the_index_and_declaration_faces` in `tests/faces.rs`; rustc 1.100.1 | plain text, Turtle, singular and plural notices, and no failure notice when all removals succeed | how a client reads them aloud |
 | Persistence refusals | Pass | `unsupported_versions_name_the_file_and_version`, `retryable_member_list_reads_retry_once_without_rebuild_advice`, `add_refuses_mount_quota_before_calling_the_model`, `late_write_failure_names_both_mounts_and_says_to_retry`, `a_concurrent_commit_is_not_overwritten_by_a_stale_writer`, `a_provider_name_is_validated_on_load_and_before_embedding` in `tests/persistence.rs`; rustc 1.100.1 | refusal wording and next steps | how a host displays core's error kinds |
 | Stored-state budget and missing-entry refusals | Pass | `restarted_reader_names_the_run_byte_budget_and_says_to_ask_again` and `restarted_reader_names_the_missing_entry_under_tight_budget` in `tests/fs_mount.rs`; rustc 1.100.1 | a byte-budget refusal says to ask again; a missing embedding names its hash and says how to rebuild | how a client reads them aloud |
+| Collection retry overflow notice | Pass | `collection_retries_are_bounded_and_notice_counts_all_waiting` and `a_digest_rebuild_retries_the_first_32_failed_names_in_order` in `tests/persistence.rs`; rustc 1.100.1 | distinguishes the count waiting for retry from additional entries left on the mount | how a client reads it aloud |
 | Automated WCAG checker (for example axe) | Blocked | this crate emits no HTML, so there is no page here to run one on | | |
 | Screen reader reading the faces and the refusals | Blocked | no screen reader has been used on this output | | everything a listener hears |
 

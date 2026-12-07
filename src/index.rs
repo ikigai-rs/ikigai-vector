@@ -154,15 +154,19 @@ fn require_checked_digest(n: &str, checked: &str, actual: &str) -> Result<()> {
     Ok(())
 }
 
-fn collection_notice(failed: usize) -> String {
-    if failed == 0 {
-        String::new()
-    } else {
-        format!(
-            "{} could not be removed\n",
-            count(failed, "stored entry", "stored entries")
-        )
+fn collection_notice(collection: persistence::CollectionOutcome) -> String {
+    if collection.waiting == 0 {
+        return String::new();
     }
+    let overflow = if collection.overflowed {
+        "; more entries remain on the mount without a retry"
+    } else {
+        ""
+    };
+    format!(
+        "{} could not be removed{overflow}\n",
+        count(collection.waiting, "stored entry", "stored entries")
+    )
 }
 
 /// The endpoint at [`INDEX_TEMPLATE`](crate::INDEX_TEMPLATE).
@@ -389,7 +393,7 @@ impl IndexEndpoint {
                 persistence::save(inv, n, &stored, None, self.inner.snapshots.as_ref(), false)
                     .await?
             } else {
-                0
+                persistence::CollectionOutcome::default()
             };
             let mut indexes = self.inner.indexes.lock().expect("index lock");
             let now: Vec<String> = indexes

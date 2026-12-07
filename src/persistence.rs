@@ -601,23 +601,24 @@ async fn entry_window(
     if let Some(bytes) = body.as_bytes() {
         return Ok(Some(EntryWindow {
             bytes: bytes.clone(),
-            _held: Vec::new(),
+            _held: None,
         }));
     }
     let mut stream = body.into_stream();
     let mut bytes = Vec::new();
-    let mut held = Vec::new();
+    let mut held = inv
+        .memory_budget()
+        .map(|budget| budget.reserve(0))
+        .transpose()?;
     while let Some(chunk) = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
         let chunk = chunk?;
         if chunk.len() > limit - bytes.len() {
             return Ok(None);
         }
-        if !chunk.is_empty() {
-            if let Some(budget) = inv.memory_budget() {
-                held.push(budget.reserve(chunk.len() as u64)?);
-            }
-            bytes.extend_from_slice(&chunk);
+        if let Some(held) = &mut held {
+            held.try_grow(chunk.len() as u64)?;
         }
+        bytes.extend_from_slice(&chunk);
     }
     Ok(Some(EntryWindow {
         bytes: bytes.into(),
@@ -627,7 +628,7 @@ async fn entry_window(
 
 struct EntryWindow {
     bytes: ikigai_core::Bytes,
-    _held: Vec<ikigai_core::Reservation>,
+    _held: Option<ikigai_core::Reservation>,
 }
 
 async fn hydrate_entries(
@@ -653,7 +654,7 @@ async fn hydrate_entries(
             inv.source(&target).await.map(|repr| {
                 Some(EntryWindow {
                     bytes: repr.bytes.into(),
-                    _held: Vec::new(),
+                    _held: None,
                 })
             })
         };
@@ -909,6 +910,12 @@ pub(crate) async fn load(inv: &Invocation<'_>, cache: &Cache, n: &str) -> Result
     Ok(Stored::File(id, snapshot))
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct CollectionOutcome {
+    pub(crate) waiting: usize,
+    pub(crate) overflowed: bool,
+}
+
 pub(crate) async fn save(
     inv: &Invocation<'_>,
     n: &str,
@@ -916,7 +923,7 @@ pub(crate) async fn save(
     mut snapshot: Option<&mut Snapshot>,
     cache: Option<&Cache>,
     repair: bool,
-) -> Result<usize> {
+) -> Result<CollectionOutcome> {
     let mut bytes = Bounded(VERSION.to_vec());
     bytes.0.resize(VERSION.len() + 65, b'\n');
     let start = bytes.0.len();
@@ -957,10 +964,12 @@ pub(crate) async fn save(
                 );
             }
             let mut failed = collect(inv, n, candidates, entries(snapshot.as_deref())).await;
+            let overflowed = failed.len() > MAX_COLLECTION_RETRIES;
+            // Keep the first 32 names in (digest, hash) order, regardless of arrival order.
             while failed.len() > MAX_COLLECTION_RETRIES {
                 failed.pop_last();
             }
-            let failed_count = failed.len();
+            let waiting = failed.len();
             if let Some(cache) = cache {
                 if !failed.is_empty() {
                     cache
@@ -984,7 +993,10 @@ pub(crate) async fn save(
                     .expect("snapshot cache lock")
                     .insert(n.to_owned(), (CacheKey::Published(bytes.0), state));
             }
-            Ok(failed_count)
+            Ok(CollectionOutcome {
+                waiting,
+                overflowed,
+            })
         }
         Err(error) => Err(write_error(n, error)),
     }
