@@ -29,6 +29,7 @@ struct Mount {
     written: Arc<AtomicUsize>,
     /// Served once, in place of the member list: a reader that read before a writer published.
     stale_once: Arc<Mutex<Option<Representation>>>,
+    after_publish: Arc<Mutex<Option<Representation>>>,
 }
 
 fn file(bytes: Vec<u8>) -> Representation {
@@ -95,6 +96,9 @@ impl Mount {
                 }
                 mount.written.fetch_add(bytes.len(), Ordering::SeqCst);
                 files.insert(n.to_string(), file(bytes));
+                if let Some(concurrent) = mount.after_publish.lock().unwrap().take() {
+                    files.insert(n.to_string(), concurrent);
+                }
                 Ok(file(Vec::new()))
             })
             .with_description(
@@ -844,4 +848,20 @@ fn a_listed_entry_still_missing_after_one_reread_refuses() {
     mount.embeddings.lock().unwrap().clear();
     let why = describe(&mount.host(), "a").unwrap_err().to_string();
     assert!(why.contains("`a`") && why.contains("rebuild"), "{why}");
+}
+
+#[test]
+fn collection_keeps_an_entry_named_by_a_concurrent_list() {
+    let mount = Mount::default();
+    let host = mount.host();
+    host.put_passage("p1", P1);
+    host.put_passage("p9", P1);
+    host.add("a", "p1", &writer("a")).unwrap();
+    let original = mount.bytes("a");
+    host.add("a", "p9", &writer("a")).unwrap();
+    let concurrent = file(mount.bytes("a"));
+    mount.replace("a", original);
+    *mount.after_publish.lock().unwrap() = Some(concurrent);
+    mount.host().remove("a", "p1", &writer("a")).unwrap();
+    assert_eq!(exists(&mount.host(), "a", "p9").unwrap(), "true");
 }

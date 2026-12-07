@@ -450,15 +450,29 @@ fn entries(snapshot: Option<&Snapshot>) -> BTreeSet<(String, String)> {
 
 /// After a member list is published, delete the entries the previous one named and this one
 /// does not. A reader still holding the previous list re-reads it once when an entry it names
-/// is gone. A delete that fails leaves an unreferenced entry, which is harmless: it is never
-/// read, and the next rebuild or removal that publishes a list collects nothing else, so the
-/// failure is not reported as the write's.
+/// is gone. A failed delete leaves an unreferenced entry, which a later add may reuse.
+/// The current list is checked again before each delete, but a concurrent publication can
+/// still occur between that check and the delete; the mount does not make them atomic.
 async fn collect(inv: &Invocation<'_>, n: &str, before: &Stored, after: Option<&Snapshot>) {
     let Stored::File(_, State::Ready(old)) = before else {
         return;
     };
     let kept = entries(after);
     for (digest, hash) in entries(Some(old)).difference(&kept) {
+        // Another writer may have published a list that uses this entry since our sink.
+        // Refuse to collect when the current list cannot be inspected.
+        let Ok(target) = iri(&format!("{STATE_PREFIX}{n}")) else {
+            continue;
+        };
+        let Ok(current) = inv.source(&target).await else {
+            continue;
+        };
+        match decode(n, &current.bytes) {
+            Some(State::Ready(current))
+                if !entries(Some(&current)).contains(&(digest.clone(), hash.clone())) => {}
+            Some(State::Retired) => {}
+            _ => continue,
+        }
         if let Ok(target) = embedding_target(n, digest, hash) {
             let _ = inv.issue(Request::new(Verb::Delete, target)).await;
         }
